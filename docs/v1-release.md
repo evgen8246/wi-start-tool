@@ -82,3 +82,12 @@
 | Очередь MSI/EXE (SHA-256, подпись, drag-and-drop, авто-флаги, `Uninstall`, перезагрузка) | OK | `Downloads`: `Frost`→`NSIS`, `NoxPlayer`→`Inno Setup`, `VencordInstaller`→`unknown` | `Frost` (`NSIS /S`) `EXIT 0`, `ADDED=[Frost]`; `NoxPlayer` (`Inno Setup`) `EXIT 0`, `ADDED=[NoxPlayer, версия 1.6.22]` | Реальные `.msi` и WiX Burn `.exe`; живое перетаскивание мышью; код `3010` + перезагрузка |
 | Блокировка, отказы, устаревший план/SID, сбой снимка, конфликт отката | OK | Фильтр `latest_applied_log()` и подтверждение отката в GUI | — | Ручное прерывание во время применения |
 | Неинтерактивная PowerShell (`scan`/`plan` OK, остальное `EXIT 4`) | OK | `plan`=`0`, `apply`/`rollback`/`install`=`4`, bad order=`2` | `apply`/`rollback`/`install`=`4` | — |
+
+## Изменения в `main` после `v1.1.0`
+
+- **Проверка комплектующих и драйверов (`7e2e761`):**
+  - Модуль `src/platform/windows/hardware.rs` (`Get-CimInstance` + `Get-PhysicalDisk` + `Win32_PnPEntity` + `Win32_PnPSignedDriver`, только чтение, без сети).
+  - Команда CLI: `.\wi-start-tool.exe hardware [--json]` (выход `0`, работает без интерактивного терминала).
+  - Вкладка GUI **`Железо`** (`Проверить железо`, `Копировать JSON`, KPI-карточки, фильтр по поиску, копируемые `Hardware ID`, пометка `[MS]` для базовых драйверов Microsoft).
+  - Проверки (`26300.10251`): `cargo test` **`16 passed; 0 failed`**, релизный EXE `16 019 456` байт (`SHA-256: 081A6166C6E382C067F9378681089FF6016B1520581084EF0382CD1E02F29246`), живой `hardware` `EXIT 0` (`5.6 с`), GUI `ALIVE=True`, `UIA=228`.
+- **Контракт `v1.2` (`99db664`):** добавлен [docs/v1.2-contract.md](v1.2-contract.md) (онлайн-поиск и установка драйверов, только GUI; реализация пока не начата).
