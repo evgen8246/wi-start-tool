@@ -5,12 +5,12 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::core::{
-    apply_driver_plan, apply_installer_plan, apply_plan, build_installer_plan, build_plan,
+    apply_driver_plan_with_progress, apply_installer_plan, apply_plan, build_installer_plan, build_plan,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
     build_driver_plan, irreversible_items, reboot_behavior_label, rollback_log, run_scan,
     update_contains_firmware,
     Action, ActionCategory, Catalog, Confirmations, DriverLog, DriverPlan, DriverQueueStorage, DriverUpdate,
-    detect_driver_vendor, official_support_page, DriverVendor, HardwareReport, InstallerRequest,
+    detect_driver_vendor, official_support_page, DriverQueueProgress, DriverVendor, HardwareReport, InstallerRequest,
     Plan, RunLog, RunStorage, ScanResult, SystemProbe,
     UpdateIdentity, WuaSearchResult,
 };
@@ -93,6 +93,11 @@ struct Palette {
     dark: bool,
 }
 
+enum DriverQueueMessage {
+    Progress(DriverQueueProgress),
+    Completed(Result<(DriverLog, bool), String>),
+}
+
 const LIGHT: Palette = Palette {
     bg: Color32::from_rgb(235, 231, 250),             // soft lavender canvas
     card: Color32::from_rgb(255, 255, 255),           // crisp white card
@@ -158,6 +163,7 @@ struct AppState {
     rollback_confirmed: bool,
     log_text: String,
     interrupted_count: usize,
+    interrupted_driver_logs: Vec<DriverLog>,
     installer_path_input: String,
     installer_args_input: String,
     installer_defer_reboot: bool,
@@ -176,7 +182,7 @@ struct AppState {
     selected_driver_updates: Vec<(String, u32)>,
     driver_plan: Option<DriverPlan>,
     driver_plan_confirmed: bool,
-    driver_queue_receiver: Option<Receiver<Result<(DriverLog, bool), String>>>,
+    driver_queue_receiver: Option<Receiver<DriverQueueMessage>>,
     driver_queue_in_progress: bool,
     status: String,
 }
@@ -201,6 +207,7 @@ impl AppState {
             rollback_confirmed: false,
             log_text: String::new(),
             interrupted_count: 0,
+            interrupted_driver_logs: Vec::new(),
             installer_path_input: String::new(),
             installer_args_input: String::new(),
             installer_defer_reboot: false,
@@ -259,6 +266,9 @@ impl AppState {
                         .find_interrupted_logs()
                         .map(|v| v.len())
                         .unwrap_or(0);
+                    self.interrupted_driver_logs = storage
+                        .find_interrupted_driver_logs()
+                        .unwrap_or_default();
                     self.last_log = storage.latest_applied_log().ok().flatten();
                     self.rollback_confirmed = false;
                 }
@@ -531,8 +541,16 @@ impl AppState {
         };
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = apply_driver_plan(&WindowsDriverQueueBackend, &storage, &plan, true);
-            let _ = sender.send(result);
+            let result = apply_driver_plan_with_progress(
+                &WindowsDriverQueueBackend,
+                &storage,
+                &plan,
+                true,
+                |progress| {
+                    let _ = sender.send(DriverQueueMessage::Progress(progress));
+                },
+            );
+            let _ = sender.send(DriverQueueMessage::Completed(result));
         });
         self.driver_queue_receiver = Some(receiver);
         self.driver_queue_in_progress = true;
@@ -546,18 +564,25 @@ impl AppState {
             .as_ref()
             .map(Receiver::try_recv);
         match response {
-            Some(Ok(Ok((log, reboot_required)))) => {
+            Some(Ok(DriverQueueMessage::Completed(Ok((log, reboot_required))))) => {
                 self.log_text = serde_json::to_string_pretty(&log).unwrap_or_default();
                 self.driver_queue_receiver = None;
                 self.driver_queue_in_progress = false;
                 self.driver_plan_confirmed = false;
+                self.reboot_recommended = reboot_required;
+                self.reboot_confirmed = false;
+                let log_path = self
+                    .storage
+                    .as_ref()
+                    .map(|storage| storage.driver_log_path(&log.plan_id).display().to_string())
+                    .unwrap_or_else(|| "путь недоступен".into());
                 self.status = if reboot_required {
-                    "Очередь завершена. Один или несколько драйверов требуют перезагрузки.".into()
+                    format!("Очередь завершена. Требуется перезагрузка. Журнал: {log_path}")
                 } else {
-                    "Очередь драйверов завершена.".into()
+                    format!("Очередь драйверов завершена. Журнал: {log_path}")
                 };
             }
-            Some(Ok(Err(error))) => {
+            Some(Ok(DriverQueueMessage::Completed(Err(error)))) => {
                 self.driver_queue_receiver = None;
                 self.driver_queue_in_progress = false;
                 self.status = format!("Очередь драйверов остановлена: {error}");
@@ -566,6 +591,17 @@ impl AppState {
                 self.driver_queue_receiver = None;
                 self.driver_queue_in_progress = false;
                 self.status = "Очередь драйверов завершилась без результата.".into();
+            }
+            Some(Ok(DriverQueueMessage::Progress(progress))) => {
+                self.status = match progress {
+                    DriverQueueProgress::ValidatingPlan => "Повторно проверяются план, сборка, SID и устройства.".into(),
+                    DriverQueueProgress::VerifyingSources => "Проверяется доверие выбранным источникам.".into(),
+                    DriverQueueProgress::CreatingRestorePoint => "Создаётся и проверяется точка восстановления.".into(),
+                    DriverQueueProgress::Installing { order, total, title } => format!("Пакет {order}/{total}: загружается, проверяется и устанавливается — {title}"),
+                    DriverQueueProgress::SavingJournal => "Сохраняется итоговый журнал драйверов.".into(),
+                    DriverQueueProgress::Completed => "Очередь драйверов завершена.".into(),
+                };
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
             Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(100)),
             None => {}
@@ -1817,6 +1853,36 @@ impl AppState {
                     .color(p.warn_fg),
                 );
             });
+        }
+        let mut refresh_interrupted_hardware = false;
+        if !self.interrupted_driver_logs.is_empty() {
+            ui.add_space(8.0);
+            pastel_card(p.warn_bg).show(ui, |ui| {
+                ui.label(RichText::new(format!(
+                    "Незавершённых очередей драйверов: {}. Проверьте устройства и журнал до новой установки.",
+                    self.interrupted_driver_logs.len()
+                )).strong().color(p.warn_fg));
+                for log in &self.interrupted_driver_logs {
+                    let completed = log.operations.iter().filter(|op| {
+                        matches!(op.status, crate::core::DriverOperationStatus::Succeeded | crate::core::DriverOperationStatus::Failed | crate::core::DriverOperationStatus::Skipped)
+                    }).count();
+                    ui.label(RichText::new(format!(
+                        "План {} · точка {} · завершено позиций {}/{}",
+                        log.plan_id,
+                        log.restore_point_sequence.map(|n| n.to_string()).unwrap_or_else(|| "не подтверждена".into()),
+                        completed,
+                        log.operations.len()
+                    )).size(11.0).color(p.text));
+                }
+                ui.label(RichText::new("Если нужно, откройте «Защита системы» → «Восстановление системы» и выберите указанную точку. Повторный запуск требует нового поиска и нового подтверждённого плана.").size(11.0).color(p.text_muted));
+                if let Some(lock) = self.storage.as_ref().and_then(|storage| storage.active_lock_description().ok().flatten()) {
+                    ui.label(RichText::new(format!("Найден active.lock: {lock}. Не удаляйте его, пока не убедитесь, что другая операция приложения не работает.")).size(10.5).color(p.warn_fg));
+                }
+                refresh_interrupted_hardware = ui.button("Обновить состояние устройств перед продолжением").clicked();
+            });
+        }
+        if refresh_interrupted_hardware {
+            self.check_hardware();
         }
     }
 

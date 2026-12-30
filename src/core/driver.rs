@@ -99,7 +99,7 @@ pub struct DriverPlan {
     pub items: Vec<DriverPlanItem>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverOperationStatus {
     Pending,
@@ -156,6 +156,16 @@ pub struct RestorePointEvidence {
     pub description: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverQueueProgress {
+    ValidatingPlan,
+    VerifyingSources,
+    CreatingRestorePoint,
+    Installing { order: u32, total: u32, title: String },
+    SavingJournal,
+    Completed,
+}
+
 pub trait DriverQueueBackend {
     fn current_context(&self) -> Result<DriverExecutionContext, String>;
     fn verify_source(&self, candidate: &DriverUpdate, source: &DriverSource) -> Result<(), String>;
@@ -179,9 +189,20 @@ pub fn apply_driver_plan(
     plan: &DriverPlan,
     confirmed: bool,
 ) -> Result<(DriverLog, bool), String> {
+    apply_driver_plan_with_progress(backend, storage, plan, confirmed, |_| {})
+}
+
+pub fn apply_driver_plan_with_progress(
+    backend: &dyn DriverQueueBackend,
+    storage: &dyn DriverQueueStorage,
+    plan: &DriverPlan,
+    confirmed: bool,
+    mut progress: impl FnMut(DriverQueueProgress),
+) -> Result<(DriverLog, bool), String> {
     if !confirmed {
         return Err("driver plan was not confirmed".to_string());
     }
+    progress(DriverQueueProgress::ValidatingPlan);
     let _lock = storage.acquire_driver_lock()?;
     let context = backend.current_context()?;
     validate_driver_plan(plan, &context.system, &context.inventory, &context.search)?;
@@ -219,6 +240,7 @@ pub fn apply_driver_plan(
     };
     storage.save_driver_log(&log)?;
 
+    progress(DriverQueueProgress::VerifyingSources);
     let mut source_errors = Vec::with_capacity(plan.items.len());
     for item in &plan.items {
         source_errors.push(backend.verify_source(&item.candidate, &item.source).err());
@@ -237,6 +259,7 @@ pub fn apply_driver_plan(
         storage.save_driver_log(&log)?;
         return Ok((log, false));
     }
+    progress(DriverQueueProgress::CreatingRestorePoint);
     let description = format!("wi-start-tool driver plan {}", plan.plan_id);
     let restore_point = match backend.create_restore_point(&description) {
         Ok(point) => point,
@@ -265,6 +288,11 @@ pub fn apply_driver_plan(
     storage.save_driver_log(&log)?;
     for index in ready_items {
         let item = &plan.items[index];
+        progress(DriverQueueProgress::Installing {
+            order: item.order + 1,
+            total: plan.items.len() as u32,
+            title: item.candidate.title.clone(),
+        });
         let operation = &mut log.operations[index];
         match backend.install(&item.candidate, &item.targets) {
             Ok(outcome) => {
@@ -291,7 +319,9 @@ pub fn apply_driver_plan(
         .operations
         .iter()
         .any(|operation| operation.reboot_required);
+    progress(DriverQueueProgress::SavingJournal);
     storage.save_driver_log(&log)?;
+    progress(DriverQueueProgress::Completed);
     Ok((log, reboot_required))
 }
 
@@ -1234,6 +1264,28 @@ mod tests {
         assert_eq!(*backend.restore_calls.borrow(), 0);
         assert!(log.operations.iter().all(|op| op.status == DriverOperationStatus::Skipped));
         assert!(log.operations[0].reason.as_deref().unwrap().contains("source verification failed"));
+    }
+
+    #[test]
+    fn driver_queue_reports_ordered_progress_to_the_ui() {
+        let (plan, context) = two_target_plan();
+        let backend = MockQueueBackend {
+            context: RefCell::new(context),
+            outcomes: RefCell::new(Vec::new()),
+            install_calls: RefCell::new(0),
+            restore_calls: RefCell::new(0),
+            source_error: false,
+            restore_error: false,
+        };
+        let storage = mock_queue_storage(None);
+        let mut progress = Vec::new();
+        apply_driver_plan_with_progress(&backend, &storage, &plan, true, |stage| progress.push(stage))
+            .unwrap();
+        assert!(matches!(progress[0], DriverQueueProgress::ValidatingPlan));
+        assert!(matches!(progress[1], DriverQueueProgress::VerifyingSources));
+        assert!(matches!(progress[2], DriverQueueProgress::CreatingRestorePoint));
+        assert!(progress.iter().any(|stage| matches!(stage, DriverQueueProgress::Installing { order: 2, total: 2, .. })));
+        assert!(matches!(progress.last(), Some(DriverQueueProgress::Completed)));
     }
 
     #[test]

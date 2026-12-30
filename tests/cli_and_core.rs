@@ -430,8 +430,10 @@ fn file_storage_lock_and_interrupted_log_detection() {
     let storage = FileStorage::new(dir.clone());
 
     let lock = storage.acquire_lock().expect("first lock should succeed");
+    assert!(storage.active_lock_description().unwrap().is_some());
     assert!(storage.acquire_lock().is_err(), "concurrent lock must fail");
     drop(lock);
+    assert!(storage.active_lock_description().unwrap().is_none());
     assert!(storage.acquire_lock().is_ok(), "lock should release on drop");
 
     let interrupted = RunLog {

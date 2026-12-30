@@ -155,6 +155,16 @@ impl FileStorage {
             .join(format!("{plan_id}.json"))
     }
 
+    pub fn active_lock_description(&self) -> Result<Option<String>, String> {
+        let path = self.root.join("active.lock");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("failed to inspect active lock {}: {error}", path.display()))?;
+        Ok(Some(text.trim().to_string()))
+    }
+
     pub fn load_plan_file(&self, path: &Path) -> Result<Plan, String> {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read plan {}: {e}", path.display()))?;
