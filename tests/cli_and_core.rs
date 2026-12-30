@@ -676,6 +676,7 @@ fn appx_matching_escaping_and_xbox_preservation() {
 struct MockInstallerBackend {
     hashes: Rc<RefCell<HashMap<String, String>>>,
     codes: Rc<RefCell<HashMap<String, i32>>>,
+    products: Rc<RefCell<std::collections::HashSet<String>>>,
 }
 
 impl InstallerBackend for MockInstallerBackend {
@@ -689,7 +690,14 @@ impl InstallerBackend for MockInstallerBackend {
     }
 
     fn execute(&self, path: &str, _args: &[String]) -> Result<i32, String> {
+        if path == "c.msi" {
+            self.products.borrow_mut().insert("Mock App C".into());
+        }
         Ok(*self.codes.borrow().get(path).unwrap_or(&0))
+    }
+
+    fn installed_products(&self) -> Result<std::collections::HashSet<String>, String> {
+        Ok(self.products.borrow().clone())
     }
 }
 
@@ -712,6 +720,7 @@ fn installer_queue_silent_mode_hash_mismatch_failure_and_deferred_reboot() {
     let backend = MockInstallerBackend {
         hashes: hashes.clone(),
         codes,
+        products: Rc::new(RefCell::new(std::collections::HashSet::new())),
     };
     let storage = MemoryStorage::new(None);
 
@@ -770,7 +779,15 @@ fn installer_queue_silent_mode_hash_mismatch_failure_and_deferred_reboot() {
     assert!(log.operations[1].reason.as_deref().unwrap().contains("changed after planning"));
     assert_eq!(log.operations[2].status, OperationStatus::Applied); // c.msi (3010)
     assert!(log.operations[2].reboot_required);
+    assert_eq!(
+        log.operations[2].verified_state.as_deref(),
+        Some("registered: Mock App C")
+    );
     assert_eq!(log.operations[3].status, OperationStatus::Applied); // d.msi (independent)
+    assert_eq!(
+        log.operations[3].verified_state.as_deref(),
+        Some("no new Uninstall entry detected")
+    );
     assert_eq!(log.operations[4].status, OperationStatus::DeferredReboot); // e.msi deferred
 
     // Non-interactive guard for install command.
@@ -855,4 +872,46 @@ fn appx_batch_evaluation_and_policy_value_conflicts_and_per_file_install_args() 
     );
     assert!(parse_args(["install", "--exe-args", "/S", "--file", "a.exe"].map(String::from)).is_err());
     assert!(parse_args(["install", "--requires-reboot-before", "--file", "a.exe"].map(String::from)).is_err());
+
+    // latest_applied_log ignores non-rollbackable logs (e.g. install logs with no previous_value).
+    let dir = std::env::temp_dir().join(format!("wi-start-tool-latest-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let storage = FileStorage::new(dir.clone());
+    let rollbackable = RunLog {
+        schema_version: 1,
+        plan_id: "plan-privacy-1".into(),
+        started_at_unix: 10,
+        finished_at_unix: Some(11),
+        operations: vec![wi_start_tool::core::OperationResult {
+            action_id: "privacy-advertising-id".into(),
+            status: OperationStatus::Applied,
+            reason: None,
+            exit_code: None,
+            reboot_required: false,
+            previous_value: Some(serde_json::json!({"kind": "absent"})),
+            verified_state: Some("disabled (0)".into()),
+        }],
+    };
+    let install_only = RunLog {
+        schema_version: 1,
+        plan_id: "plan-install-2".into(),
+        started_at_unix: 20,
+        finished_at_unix: Some(21),
+        operations: vec![wi_start_tool::core::OperationResult {
+            action_id: "install:a.msi".into(),
+            status: OperationStatus::Applied,
+            reason: None,
+            exit_code: Some(0),
+            reboot_required: false,
+            previous_value: None,
+            verified_state: Some("registered: A".into()),
+        }],
+    };
+    storage.save_log(&rollbackable).unwrap();
+    storage.save_log(&install_only).unwrap();
+    assert_eq!(
+        storage.latest_applied_log().unwrap().map(|l| l.plan_id),
+        Some("plan-privacy-1".into())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

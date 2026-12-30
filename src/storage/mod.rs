@@ -145,7 +145,11 @@ impl FileStorage {
                 continue;
             }
             if let Ok(log) = self.load_log_file(&path) {
-                if !log.plan_id.ends_with("-rollback") {
+                let has_rollbackable = log.operations.iter().any(|op| {
+                    op.status == crate::core::OperationStatus::Applied
+                        && op.previous_value.is_some()
+                });
+                if !log.plan_id.ends_with("-rollback") && has_rollbackable {
                     logs.push(log);
                 }
             }

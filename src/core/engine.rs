@@ -729,6 +729,10 @@ pub struct InstallerRequest {
 pub trait InstallerBackend {
     fn inspect_file(&self, path: &str) -> Result<(String, Option<String>), String>;
     fn execute(&self, path: &str, args: &[String]) -> Result<i32, String>;
+    /// Snapshot of registered product display names from Uninstall registry keys.
+    fn installed_products(&self) -> Result<HashSet<String>, String> {
+        Ok(HashSet::new())
+    }
 }
 
 /// Builds an ordered batch installer plan, skipping files with missing path or unknown silent mode.
@@ -892,12 +896,29 @@ where
             }
         }
 
+        let before_products = backend.installed_products().ok();
         match backend.execute(path, &item.args) {
             Ok(code) => {
                 let (ok, needs_reboot) = interpret_exit(code);
                 if needs_reboot {
                     reboot_pending = true;
                 }
+                let verified_state = if ok {
+                    before_products.as_ref().and_then(|before| {
+                        backend.installed_products().ok().map(|after| {
+                            let mut added: Vec<String> =
+                                after.difference(before).cloned().collect();
+                            added.sort();
+                            if added.is_empty() {
+                                "no new Uninstall entry detected".to_string()
+                            } else {
+                                format!("registered: {}", added.join(", "))
+                            }
+                        })
+                    })
+                } else {
+                    None
+                };
                 log.operations.push(OperationResult {
                     action_id: item.action_id.clone(),
                     status: if ok {
@@ -915,7 +936,7 @@ where
                     exit_code: Some(code),
                     reboot_required: needs_reboot,
                     previous_value: None,
-                    verified_state: None,
+                    verified_state,
                 });
             }
             Err(err) => {

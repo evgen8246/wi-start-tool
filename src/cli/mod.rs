@@ -8,7 +8,7 @@ use crate::core::{
     StateBackend,
 };
 use crate::platform::windows::installer::{
-    interpret_exit_code, resolve_silent_args, WindowsInstallerBackend,
+    interpret_exit_code, request_system_reboot, resolve_silent_args, WindowsInstallerBackend,
 };
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, write_atomic, FileStorage};
@@ -441,6 +441,12 @@ pub fn run_with_deps<I: IntoIterator<Item = String>>(
                     println!("Saved log: {}", storage.log_path(&log.plan_id).display());
                     if reboot_recommended {
                         println!("NOTE: A reboot is required to complete one or more installations.");
+                        if prompt_yes_no("Reboot now? [y/N]: ") {
+                            if let Err(e) = request_system_reboot() {
+                                eprintln!("error: {e}");
+                                return EXIT_ERROR;
+                            }
+                        }
                     }
                     EXIT_OK
                 }
@@ -472,7 +478,7 @@ USAGE:
   wi-start-tool plan --select <id1,id2> [--out <p>] [--json] Build execution plan
   wi-start-tool apply --plan <path>                          Apply confirmed plan (interactive only)
   wi-start-tool rollback --log <path> [--overwrite-conflicts] Rollback settings (interactive only)
-  wi-start-tool install --file <p> [--exe-args \"<a>\"] [--requires-reboot-before] Batch silent install (interactive only)
+  wi-start-tool install --file <p> [--exe-args \"<a>\"] [--requires-reboot-before] Batch silent install (interactive only; flags apply to preceding --file)
   wi-start-tool --help                                       Show this help
 
 EXIT CODES:

@@ -9,7 +9,7 @@ use crate::core::{
     RunLog, RunStorage, ScanResult,
 };
 use crate::platform::windows::installer::{
-    interpret_exit_code, resolve_silent_args, WindowsInstallerBackend,
+    interpret_exit_code, request_system_reboot, resolve_silent_args, WindowsInstallerBackend,
 };
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
@@ -41,6 +41,7 @@ struct AppState {
     plan_confirmed: bool,
     irreversible_confirmed: bool,
     last_log: Option<RunLog>,
+    rollback_confirmed: bool,
     log_text: String,
     interrupted_count: usize,
     installer_path_input: String,
@@ -49,6 +50,8 @@ struct AppState {
     installer_requests: Vec<InstallerRequest>,
     installer_plan: Option<(Plan, Vec<(String, String)>)>,
     installer_confirmed: bool,
+    reboot_recommended: bool,
+    reboot_confirmed: bool,
     status: String,
 }
 
@@ -66,6 +69,7 @@ impl AppState {
             plan_confirmed: false,
             irreversible_confirmed: false,
             last_log: None,
+            rollback_confirmed: false,
             log_text: String::new(),
             interrupted_count: 0,
             installer_path_input: String::new(),
@@ -74,6 +78,8 @@ impl AppState {
             installer_requests: Vec::new(),
             installer_plan: None,
             installer_confirmed: false,
+            reboot_recommended: false,
+            reboot_confirmed: false,
             status: String::new(),
         };
         app.refresh();
@@ -105,6 +111,7 @@ impl AppState {
                         .map(|v| v.len())
                         .unwrap_or(0);
                     self.last_log = storage.latest_applied_log().ok().flatten();
+                    self.rollback_confirmed = false;
                 }
                 self.status = "Сканирование выполнено (только чтение).".to_string();
             }
@@ -156,7 +163,8 @@ impl AppState {
         ) {
             Ok(log) => {
                 self.log_text = format_log_human(&log);
-                self.last_log = Some(log);
+                self.last_log = self.storage.as_ref().and_then(|s| s.latest_applied_log().ok().flatten());
+                self.rollback_confirmed = false;
                 self.plan = None;
                 self.plan_confirmed = false;
                 self.irreversible_confirmed = false;
@@ -178,6 +186,7 @@ impl AppState {
         match rollback_log(&WindowsProbe, storage, catalog, source, false) {
             Ok(log) => {
                 self.log_text = format_log_human(&log);
+                self.rollback_confirmed = false;
                 self.status = "Откат завершён.".to_string();
             }
             Err(err) => {
@@ -227,6 +236,8 @@ impl AppState {
                 self.log_text = format_log_human(&log);
                 self.installer_plan = None;
                 self.installer_confirmed = false;
+                self.reboot_recommended = reboot_needed;
+                self.reboot_confirmed = false;
                 self.status = if reboot_needed {
                     "Установка завершена. Требуется перезагрузка.".to_string()
                 } else {
@@ -277,7 +288,7 @@ impl eframe::App for AppState {
                 }
                 if ui
                     .add_enabled(
-                        self.last_log.is_some(),
+                        self.last_log.is_some() && self.rollback_confirmed,
                         egui::Button::new("Откатить последний запуск"),
                     )
                     .clicked()
@@ -285,6 +296,12 @@ impl eframe::App for AppState {
                     self.rollback_last();
                 }
             });
+            if self.last_log.is_some() {
+                ui.checkbox(
+                    &mut self.rollback_confirmed,
+                    "Подтверждаю откат обратимых настроек из последнего запуска",
+                );
+            }
 
             ui.label(&self.status);
             ui.separator();
@@ -325,8 +342,16 @@ impl eframe::App for AppState {
                             .selectable(true),
                     );
                     ui.checkbox(&mut self.plan_confirmed, "Подтверждаю выполнение плана");
-                    let has_irrev = !irreversible_items(plan).is_empty();
+                    let irrev = irreversible_items(plan);
+                    let has_irrev = !irrev.is_empty();
                     if has_irrev {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Необратимые операции в плане:",
+                        );
+                        for item in &irrev {
+                            ui.label(format!("  - {} ({:?})", item.action_id, item.reversibility));
+                        }
                         ui.checkbox(
                             &mut self.irreversible_confirmed,
                             "Подтверждаю выполнение всех необратимых операций",
@@ -407,6 +432,23 @@ impl eframe::App for AppState {
                             .clicked()
                         {
                             self.run_queue_plan();
+                        }
+                    }
+                }
+
+                if self.reboot_recommended {
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Для завершения установки требуется перезагрузка системы.",
+                    );
+                    ui.checkbox(&mut self.reboot_confirmed, "Подтверждаю перезагрузку сейчас");
+                    if ui
+                        .add_enabled(self.reboot_confirmed, egui::Button::new("Перезагрузить сейчас"))
+                        .clicked()
+                    {
+                        if let Err(err) = request_system_reboot() {
+                            self.status = format!("Ошибка перезагрузки: {err}");
                         }
                     }
                 }

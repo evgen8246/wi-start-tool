@@ -5,8 +5,9 @@
 - **Целевая ОС:** Windows 11 Pro x64 `26H2`, проверенная сборка **`26300.10251`** (`EditionID: Professional`, детект по `CurrentBuildNumber` / `UBR`, без опоры на `ProductName`).
 - **Сборка:** `cargo build --release --target x86_64-pc-windows-msvc` (`+crt-static`).
 - **Артефакт:** `target/x86_64-pc-windows-msvc/release/wi-start-tool.exe`
-  - Размер: `15 356 928` байт (~14.6 МБ)
-  - SHA-256: `708AFE987174C46E97BE6168D588D54BB145551F44272`
+  - Размер: `15 391 744` байт (~14.7 МБ)
+  - SHA-256: `9227301C24A17C7FC12DF5033870A2BCCC8C1481737FFFF23DD324F062F80D98`
+  - Релиз GitHub: [`v1.0.1`](https://github.com/evgen8246/wi-start-tool/releases/tag/v1.0.1)
   - Внешние рантаймы: отсутствуют (`dumpbin /dependents` показывает только системные DLL Windows, включая `uiautomationcore.dll`).
 - **Каталог:** `schema_version = 1`, `catalog_version = 1`, **`34` действия** (`14` конфиденциальность/реклама, `7` очистка диска, `13` встроенных AppX текущего профиля).
 
