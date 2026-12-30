@@ -278,7 +278,7 @@ pub fn check_update_remnants_applicability(is_elevated: bool) -> Result<Option<S
         ));
     }
     let output = std::process::Command::new("dism.exe")
-        .args(["/Online", "/Cleanup-Image", "/AnalyzeComponentStore"])
+        .args(["/English", "/Online", "/Cleanup-Image", "/AnalyzeComponentStore"])
         .output()
         .map_err(|e| format!("failed to run dism.exe: {e}"))?;
     if !output.status.success() {
