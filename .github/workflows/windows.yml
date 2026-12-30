@@ -1,0 +1,43 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build portable EXE
+        run: cargo build --locked --release
+
+      - name: Run Rust tests
+        run: cargo test --locked --release
+
+      - name: Check CLI and read-only scan
+        shell: pwsh
+        run: |
+          $exe = "target/$env:CARGO_BUILD_TARGET/release/wi-start-tool.exe"
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'CLI help failed' }
+          $json = & $exe scan --json
+          if ($LASTEXITCODE -ne 0) { throw 'Scan failed' }
+          $scan = $json | ConvertFrom-Json
+          if (-not $scan.schema_version -or -not $scan.actions.Count) {
+            throw 'Missing scan schema or actions'
+          }
