@@ -15,6 +15,13 @@ use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
 
 pub fn run() -> Result<(), String> {
+    // On Windows VMs/Sandbox, Vulkan probing can crash with 0xC0000005 before Rust fallback runs.
+    // Default to DX12 + OpenGL unless the user explicitly configured WGPU_BACKEND.
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        std::env::set_var("WGPU_BACKEND", "dx12,gl");
+    }
+
     let run_with = |renderer: eframe::Renderer| {
         let options = eframe::NativeOptions {
             renderer,
