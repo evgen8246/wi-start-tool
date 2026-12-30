@@ -1,18 +1,22 @@
 use std::collections::HashSet;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::core::{
     apply_installer_plan, apply_plan, build_installer_plan, build_plan,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
-    irreversible_items, rollback_log, run_scan, Action, ActionCategory, Catalog, Confirmations,
-    HardwareReport, InstallerRequest, Plan, RunLog, RunStorage, ScanResult,
+    irreversible_items, rollback_log, run_scan, update_contains_firmware, Action, ActionCategory,
+    Catalog, Confirmations, DriverUpdate, HardwareReport, InstallerRequest, Plan, RunLog,
+    RunStorage, ScanResult, WuaSearchResult,
 };
 use crate::platform::windows::hardware::probe_hardware;
 use crate::platform::windows::installer::{
     detect_exe_framework, interpret_exit_code, request_system_reboot, resolve_silent_args,
     WindowsInstallerBackend,
 };
+use crate::platform::windows::wua::WindowsUpdateBackend;
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
 
@@ -162,6 +166,10 @@ struct AppState {
     hardware: Option<HardwareReport>,
     hardware_json: Option<String>,
     hardware_error: Option<String>,
+    driver_search: Option<WuaSearchResult>,
+    driver_search_error: Option<String>,
+    driver_search_receiver: Option<Receiver<Result<WuaSearchResult, String>>>,
+    driver_search_in_progress: bool,
     status: String,
 }
 
@@ -196,6 +204,10 @@ impl AppState {
             hardware: None,
             hardware_json: None,
             hardware_error: None,
+            driver_search: None,
+            driver_search_error: None,
+            driver_search_receiver: None,
+            driver_search_in_progress: false,
             status: String::new(),
         };
         app.refresh();
@@ -389,6 +401,57 @@ impl AppState {
                 self.hardware_error = Some(err.clone());
                 self.status = format!("Ошибка проверки железа: {err}");
             }
+        }
+    }
+
+    fn start_driver_search(&mut self, ctx: &egui::Context) {
+        if self.driver_search_in_progress {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(WindowsUpdateBackend.search_driver_updates());
+        });
+        self.driver_search = None;
+        self.driver_search_error = None;
+        self.driver_search_receiver = Some(receiver);
+        self.driver_search_in_progress = true;
+        self.status = "Идёт read-only поиск драйверов в Windows Update.".to_string();
+        ctx.request_repaint();
+    }
+
+    fn poll_driver_search(&mut self, ctx: &egui::Context) {
+        let response = self
+            .driver_search_receiver
+            .as_ref()
+            .map(Receiver::try_recv);
+        match response {
+            Some(Ok(Ok(result))) => {
+                self.driver_search = Some(result);
+                self.driver_search_receiver = None;
+                self.driver_search_in_progress = false;
+                let count = self
+                    .driver_search
+                    .as_ref()
+                    .map(|result| result.updates.len())
+                    .unwrap_or(0);
+                self.status = format!("Windows Update завершил поиск. Предложений: {count}.");
+            }
+            Some(Ok(Err(error))) => {
+                self.driver_search_error = Some(error.clone());
+                self.driver_search_receiver = None;
+                self.driver_search_in_progress = false;
+                self.status = format!("Ошибка поиска Windows Update: {error}");
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.driver_search_error = Some("Фоновый поиск завершился без результата.".to_string());
+                self.driver_search_receiver = None;
+                self.driver_search_in_progress = false;
+            }
+            Some(Err(TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            None => {}
         }
     }
 
@@ -1106,6 +1169,17 @@ impl AppState {
                     if pill_button(ui, "Проверить железо", p.cta_bg, p.cta_fg, true).clicked() {
                         self.check_hardware();
                     }
+                    if pill_button(
+                        ui,
+                        "Поиск Windows Update",
+                        p.cta_secondary_bg,
+                        p.cta_secondary_fg,
+                        !self.driver_search_in_progress,
+                    )
+                    .clicked()
+                    {
+                        self.start_driver_search(ui.ctx());
+                    }
                     if let Some(json) = self.hardware_json.clone() {
                         if chip_button(ui, p, "Копировать JSON", false).clicked() {
                             ui.ctx().copy_text(json);
@@ -1115,6 +1189,26 @@ impl AppState {
                 });
             });
         });
+
+        if self.driver_search_in_progress {
+            ui.add_space(8.0);
+            card_frame(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(RichText::new("Поиск предложений Windows Update…").color(p.text));
+                });
+            });
+        }
+        if let Some(error) = &self.driver_search_error {
+            ui.add_space(8.0);
+            pastel_card(p.warn_bg).show(ui, |ui| {
+                ui.label(RichText::new(format!("Поиск Windows Update завершился ошибкой: {error}"))
+                    .color(p.warn_fg));
+            });
+        }
+        if let Some(result) = &self.driver_search {
+            self.render_driver_candidates(ui, p, result);
+        }
 
         if let Some(err) = &self.hardware_error {
             ui.add_space(8.0);
@@ -1608,10 +1702,116 @@ impl AppState {
             });
         }
     }
+
+    fn render_driver_candidates(&self, ui: &mut egui::Ui, p: Palette, result: &WuaSearchResult) {
+        let query = self.search.trim().to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for update in &result.updates {
+            collect_visible_candidates(update, &query, &mut seen, &mut candidates);
+        }
+        ui.add_space(8.0);
+        card_frame(p).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("Кандидаты Windows Update ({})", candidates.len()))
+                    .strong()
+                    .color(p.text),
+            );
+            if candidates.is_empty() {
+                ui.label(RichText::new("Подходящих предложений не найдено.").color(p.text_muted));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("wua-driver-candidates")
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for update in candidates {
+                        ui.separator();
+                        ui.label(RichText::new(&update.title).strong().color(p.text));
+                        ui.label(
+                            RichText::new(format!(
+                                "UpdateID {} · ревизия {}",
+                                update.identity.update_id, update.identity.revision
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(p.text_muted),
+                        );
+                        if let Some(bytes) = update.max_download_bytes {
+                            ui.label(
+                                RichText::new(format!("Размер до загрузки: {} МБ", bytes / 1_048_576))
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                            );
+                        }
+                        if update_contains_firmware(update) {
+                            ui.label(
+                                RichText::new("Firmware/UEFI: предложение будет заблокировано")
+                                    .size(11.0)
+                                    .color(p.warn_fg),
+                            );
+                        }
+                        if update.devices.is_empty() {
+                            ui.label(
+                                RichText::new("Целевое устройство не определено. Требуется ручная проверка.")
+                                    .size(11.0)
+                                    .color(p.warn_fg),
+                            );
+                        }
+                        for device in &update.devices {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · {} · v{} · {}",
+                                    device.class, device.model, device.provider, device.version,
+                                    device.date
+                                ))
+                                .size(11.0)
+                                .color(p.text_muted),
+                            );
+                            for hardware_id in &device.hardware_ids {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(hardware_id)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(p.text_muted),
+                                    )
+                                    .selectable(true),
+                                );
+                            }
+                        }
+                    }
+                });
+        });
+    }
+}
+
+fn collect_visible_candidates<'a>(
+    update: &'a DriverUpdate,
+    query: &str,
+    seen: &mut HashSet<(String, u32)>,
+    candidates: &mut Vec<&'a DriverUpdate>,
+) {
+    let matches_query = query.is_empty()
+        || update.title.to_ascii_lowercase().contains(query)
+        || update.identity.update_id.to_ascii_lowercase().contains(query)
+        || update.devices.iter().any(|device| {
+            device.model.to_ascii_lowercase().contains(query)
+                || device.class.to_ascii_lowercase().contains(query)
+                || device.provider.to_ascii_lowercase().contains(query)
+                || device.hardware_ids.iter().any(|id| id.to_ascii_lowercase().contains(query))
+        });
+    let key = (update.identity.update_id.clone(), update.identity.revision);
+    if matches_query && seen.insert(key) {
+        candidates.push(update);
+    }
+    for component in &update.components {
+        collect_visible_candidates(component, query, seen, candidates);
+    }
 }
 
 impl eframe::App for AppState {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_driver_search(ui.ctx());
         self.handle_dropped_files(ui.ctx());
         let p = self.palette();
         apply_visuals(ui.ctx(), p);

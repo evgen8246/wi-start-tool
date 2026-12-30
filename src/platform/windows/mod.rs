@@ -4,6 +4,7 @@ pub mod appx;
 pub mod cleanup;
 pub mod hardware;
 pub mod installer;
+pub mod wua;
 
 pub struct WindowsProbe;
 
