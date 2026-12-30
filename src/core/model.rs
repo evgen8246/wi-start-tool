@@ -270,6 +270,28 @@ pub struct DriverEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledDriver {
+    pub provider: String,
+    pub version: String,
+    pub date: String,
+    pub inf_name: String,
+    pub manufacturer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareDevice {
+    pub instance_id: String,
+    pub name: String,
+    pub class: String,
+    pub manufacturer: String,
+    pub hardware_ids: Vec<String>,
+    pub compatible_ids: Vec<String>,
+    pub status: Option<String>,
+    pub problem_code: Option<u32>,
+    pub installed_driver: Option<InstalledDriver>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareReport {
     pub schema_version: u32,
     pub board: BoardInfo,
@@ -278,4 +300,8 @@ pub struct HardwareReport {
     pub disks: Vec<DiskInfo>,
     pub problem_devices: Vec<ProblemDevice>,
     pub key_drivers: Vec<DriverEntry>,
+    #[serde(default)]
+    pub devices: Vec<HardwareDevice>,
+    #[serde(default)]
+    pub inventory_errors: Vec<String>,
 }

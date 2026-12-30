@@ -1122,6 +1122,17 @@ impl AppState {
                 ui.label(RichText::new(format!("Ошибка: {err}")).color(p.warn_fg));
             });
         }
+        if let Some(report) = &self.hardware {
+            if !report.inventory_errors.is_empty() {
+                ui.add_space(8.0);
+                pastel_card(p.warn_bg).show(ui, |ui| {
+                    ui.label(RichText::new("Часть сведений об устройствах недоступна.").strong().color(p.warn_fg));
+                    for error in &report.inventory_errors {
+                        ui.label(RichText::new(error).size(11.0).color(p.warn_fg));
+                    }
+                });
+            }
+        }
 
         let Some(report) = &self.hardware else {
             ui.add_space(8.0);
@@ -1250,6 +1261,106 @@ impl AppState {
         }
 
         let query = self.search.trim().to_ascii_lowercase();
+        if !report.devices.is_empty() {
+            let mut devices: Vec<_> = report
+                .devices
+                .iter()
+                .filter(|device| {
+                    query.is_empty()
+                        || device.name.to_ascii_lowercase().contains(&query)
+                        || device.class.to_ascii_lowercase().contains(&query)
+                        || device.instance_id.to_ascii_lowercase().contains(&query)
+                        || device
+                            .hardware_ids
+                            .iter()
+                            .chain(device.compatible_ids.iter())
+                            .any(|id| id.to_ascii_lowercase().contains(&query))
+                        || device.installed_driver.as_ref().is_some_and(|driver| {
+                            driver.provider.to_ascii_lowercase().contains(&query)
+                                || driver.version.to_ascii_lowercase().contains(&query)
+                        })
+                })
+                .collect();
+            devices.sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then_with(|| left.instance_id.cmp(&right.instance_id))
+            });
+            ui.add_space(8.0);
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("Все PnP-устройства ({})", devices.len()))
+                        .strong()
+                        .color(p.text),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("hardware-device-inventory")
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        for device in &devices {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("{} · {}", device.name, device.class))
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            let instance_id = if device.instance_id.is_empty() {
+                                "ID экземпляра недоступен"
+                            } else {
+                                &device.instance_id
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(instance_id)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.text_muted),
+                                )
+                                .selectable(true),
+                            );
+                            let status = device.status.as_deref().unwrap_or("нет данных");
+                            let problem = device.problem_code.unwrap_or(0);
+                            let status_color = if problem != 0 || !status.eq_ignore_ascii_case("OK") {
+                                p.warn_fg
+                            } else {
+                                p.text_muted
+                            };
+                            ui.label(
+                                RichText::new(format!("PnP: {status} · код ошибки: {problem}"))
+                                    .size(11.0)
+                                    .color(status_color),
+                            );
+                            if let Some(driver) = &device.installed_driver {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Драйвер: {} · v{} · {} · {}",
+                                        driver.provider, driver.version, driver.date, driver.inf_name
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Нет связанной записи установленного драйвера")
+                                        .size(11.0)
+                                        .color(p.warn_fg),
+                                );
+                            }
+                            for hardware_id in &device.hardware_ids {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(hardware_id)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(p.text_muted),
+                                    )
+                                    .selectable(true),
+                                );
+                            }
+                        }
+                    });
+            });
+        }
         let drivers: Vec<_> = report
             .key_drivers
             .iter()

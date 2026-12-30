@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use crate::core::model::HardwareDevice;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateIdentity {
@@ -54,6 +56,88 @@ pub struct CacheManifestEntry {
 pub struct RestorePoint {
     pub sequence: u32,
     pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceMatch {
+    ExactInstance(String),
+    HardwareIds(String),
+    Ambiguous(Vec<String>),
+    NoMatch,
+}
+
+pub fn match_update_device(candidate: &DriverDevice, inventory: &[HardwareDevice]) -> DeviceMatch {
+    let instance_id = candidate.instance_id.trim();
+    if !instance_id.is_empty() {
+        let exact: Vec<_> = inventory
+            .iter()
+            .filter(|device| device.instance_id.eq_ignore_ascii_case(instance_id))
+            .map(|device| device.instance_id.clone())
+            .collect();
+        if exact.len() == 1 {
+            return DeviceMatch::ExactInstance(exact[0].clone());
+        }
+        if exact.len() > 1 {
+            return DeviceMatch::Ambiguous(exact);
+        }
+    }
+
+    let candidate_ids: HashSet<_> = candidate
+        .hardware_ids
+        .iter()
+        .map(|id| id.trim().to_ascii_uppercase())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if candidate_ids.is_empty() {
+        return DeviceMatch::NoMatch;
+    }
+    let mut matched: HashMap<String, ()> = HashMap::new();
+    for device in inventory {
+        if device.instance_id.trim().is_empty() {
+            continue;
+        }
+        if device
+            .hardware_ids
+            .iter()
+            .chain(device.compatible_ids.iter())
+            .map(|id| id.trim().to_ascii_uppercase())
+            .any(|id| candidate_ids.contains(&id))
+        {
+            matched.insert(device.instance_id.clone(), ());
+        }
+    }
+    let mut instance_ids: Vec<_> = matched.into_keys().collect();
+    instance_ids.sort();
+    match instance_ids.as_slice() {
+        [id] => DeviceMatch::HardwareIds(id.clone()),
+        [] => DeviceMatch::NoMatch,
+        _ => DeviceMatch::Ambiguous(instance_ids),
+    }
+}
+
+pub fn device_is_firmware(device: &HardwareDevice) -> bool {
+    device.class.eq_ignore_ascii_case("firmware")
+        || device
+            .hardware_ids
+            .iter()
+            .chain(device.compatible_ids.iter())
+            .map(|id| id.trim().to_ascii_uppercase())
+            .any(|id| id.starts_with("UEFI\\RES_") || id.starts_with("ACPI\\MSFT0200"))
+}
+
+pub fn device_is_problematic(device: &HardwareDevice) -> bool {
+    device.problem_code.is_some_and(|code| code != 0)
+        || device
+            .status
+            .as_deref()
+            .is_some_and(|status| !status.eq_ignore_ascii_case("OK"))
+}
+
+pub fn device_uses_generic_microsoft_driver(device: &HardwareDevice) -> bool {
+    device
+        .installed_driver
+        .as_ref()
+        .is_some_and(|driver| driver.provider.trim().eq_ignore_ascii_case("Microsoft"))
 }
 
 pub fn validate_wua_search(result: &WuaSearchResult) -> Result<(), String> {
@@ -182,6 +266,7 @@ fn is_sha256(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::model::InstalledDriver;
 
     fn identity(revision: u32) -> UpdateIdentity {
         UpdateIdentity {
@@ -198,6 +283,26 @@ mod tests {
             sha256: hash.to_string(),
             catalog_verified: true,
             publisher: Some("Microsoft Windows Hardware Compatibility Publisher".to_string()),
+        }
+    }
+
+    fn hardware_device(instance_id: &str, hardware_id: &str) -> HardwareDevice {
+        HardwareDevice {
+            instance_id: instance_id.to_string(),
+            name: "Display Adapter".to_string(),
+            class: "Display".to_string(),
+            manufacturer: "Board Vendor".to_string(),
+            hardware_ids: vec![hardware_id.to_string()],
+            compatible_ids: Vec::new(),
+            status: Some("OK".to_string()),
+            problem_code: Some(0),
+            installed_driver: Some(InstalledDriver {
+                provider: "Microsoft".to_string(),
+                version: "1.0".to_string(),
+                date: "2026-01-01".to_string(),
+                inf_name: "display.inf".to_string(),
+                manufacturer: "Board Vendor".to_string(),
+            }),
         }
     }
 
@@ -312,5 +417,74 @@ mod tests {
         assert!(validate_installer_signature(false, Some("AMD Inc."), "AMD Inc.").is_err());
         assert!(validate_installer_signature(true, Some("Unknown"), "AMD Inc.").is_err());
         assert!(validate_installer_signature(true, None, "AMD Inc.").is_err());
+    }
+
+    #[test]
+    fn device_matching_prefers_instance_id_and_blocks_ambiguous_hardware_ids() {
+        let inventory = vec![
+            hardware_device("PCI\\VEN_1002&DEV_1234\\A", "PCI\\VEN_1002&DEV_1234"),
+            hardware_device("PCI\\VEN_1002&DEV_1234\\B", "PCI\\VEN_1002&DEV_1234"),
+        ];
+        let candidate = DriverDevice {
+            instance_id: "pci\\ven_1002&dev_1234\\b".into(),
+            hardware_ids: vec!["PCI\\VEN_1002&DEV_1234".into()],
+            class: "Display".into(),
+            model: "GPU".into(),
+            provider: "AMD".into(),
+            version: "2.0".into(),
+            date: "2026-01-01".into(),
+            inf_name: "oem42.inf".into(),
+            problem_code: None,
+            status: None,
+        };
+        assert_eq!(
+            match_update_device(&candidate, &inventory),
+            DeviceMatch::ExactInstance("PCI\\VEN_1002&DEV_1234\\B".into())
+        );
+        let without_instance = DriverDevice {
+            instance_id: String::new(),
+            ..candidate
+        };
+        assert_eq!(
+            match_update_device(&without_instance, &inventory),
+            DeviceMatch::Ambiguous(vec![
+                "PCI\\VEN_1002&DEV_1234\\A".into(),
+                "PCI\\VEN_1002&DEV_1234\\B".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn device_matching_accepts_one_compatible_id_match() {
+        let mut device = hardware_device("PCI\\TEST\\0", "PCI\\VEN_1002&DEV_1234");
+        device.compatible_ids = vec!["PCI\\CC_0300".into()];
+        let candidate = DriverDevice {
+            instance_id: String::new(),
+            hardware_ids: vec!["pci\\cc_0300".into()],
+            class: "Display".into(),
+            model: "GPU".into(),
+            provider: "Vendor".into(),
+            version: "2.0".into(),
+            date: String::new(),
+            inf_name: String::new(),
+            problem_code: None,
+            status: None,
+        };
+        assert_eq!(
+            match_update_device(&candidate, &[device]),
+            DeviceMatch::HardwareIds("PCI\\TEST\\0".into())
+        );
+    }
+
+    #[test]
+    fn device_states_distinguish_problem_codes_status_and_generic_driver() {
+        let mut device = hardware_device("PCI\\TEST\\0", "PCI\\VEN_1002&DEV_1234");
+        assert!(device_uses_generic_microsoft_driver(&device));
+        assert!(!device_is_problematic(&device));
+        device.problem_code = Some(28);
+        assert!(device_is_problematic(&device));
+        device.problem_code = Some(0);
+        device.status = Some("Error".into());
+        assert!(device_is_problematic(&device));
     }
 }

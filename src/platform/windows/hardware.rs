@@ -1,8 +1,8 @@
 use serde::Deserialize;
 
 use crate::core::{
-    BoardInfo, CpuInfo, DiskInfo, DriverEntry, HardwareReport, ProblemDevice, RamStick,
-    HARDWARE_SCHEMA_VERSION,
+    BoardInfo, CpuInfo, DiskInfo, DriverEntry, HardwareDevice, HardwareReport, InstalledDriver,
+    ProblemDevice, RamStick, HARDWARE_SCHEMA_VERSION,
 };
 
 #[derive(Default, Deserialize)]
@@ -98,6 +98,42 @@ struct RawDriver {
 }
 
 #[derive(Default, Deserialize)]
+struct RawInstalledDriver {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    inf_name: String,
+    #[serde(default)]
+    manufacturer: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDevice {
+    #[serde(default)]
+    instance_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    manufacturer: String,
+    #[serde(default)]
+    hardware_ids: Vec<String>,
+    #[serde(default)]
+    compatible_ids: Vec<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    problem_code: Option<u32>,
+    #[serde(default)]
+    installed_driver: Option<RawInstalledDriver>,
+}
+
+#[derive(Default, Deserialize)]
 struct RawHardware {
     #[serde(default)]
     board: RawBoard,
@@ -111,6 +147,10 @@ struct RawHardware {
     problem_devices: Vec<RawProblem>,
     #[serde(default)]
     key_drivers: Vec<RawDriver>,
+    #[serde(default)]
+    devices: Vec<RawDevice>,
+    #[serde(default)]
+    inventory_errors: Vec<String>,
 }
 
 pub fn is_generic_microsoft_driver(provider: &str) -> bool {
@@ -215,6 +255,43 @@ pub fn parse_hardware_json(raw: &str) -> Result<HardwareReport, String> {
             })
             .collect(),
         key_drivers,
+        devices: parsed
+            .devices
+            .into_iter()
+            .map(|device| HardwareDevice {
+                instance_id: clean(device.instance_id),
+                name: clean(device.name),
+                class: clean(device.class),
+                manufacturer: clean(device.manufacturer),
+                hardware_ids: device
+                    .hardware_ids
+                    .into_iter()
+                    .map(clean)
+                    .filter(|value| !value.is_empty())
+                    .collect(),
+                compatible_ids: device
+                    .compatible_ids
+                    .into_iter()
+                    .map(clean)
+                    .filter(|value| !value.is_empty())
+                    .collect(),
+                status: device.status.map(clean).filter(|value| !value.is_empty()),
+                problem_code: device.problem_code,
+                installed_driver: device.installed_driver.map(|driver| InstalledDriver {
+                    provider: clean(driver.provider),
+                    version: clean(driver.version),
+                    date: clean(driver.date),
+                    inf_name: clean(driver.inf_name),
+                    manufacturer: clean(driver.manufacturer),
+                }),
+            })
+            .collect(),
+        inventory_errors: parsed
+            .inventory_errors
+            .into_iter()
+            .map(clean)
+            .filter(|error| !error.is_empty())
+            .collect(),
     })
 }
 
@@ -280,7 +357,15 @@ $disks = if ($pd.Count -gt 0) {
   })
 }
 
-$problem_devices = @(Get-CimInstance Win32_PnPEntity | Where-Object {
+$inventory_errors = @()
+$pnp = @()
+$signed_records = @()
+try { $pnp = @(Get-CimInstance -ClassName Win32_PnPEntity -ErrorAction Stop) }
+catch { $inventory_errors += "PnP inventory: $($_.Exception.Message)" }
+try { $signed_records = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop) }
+catch { $inventory_errors += "Signed driver inventory: $($_.Exception.Message)" }
+
+$problem_devices = @($pnp | Where-Object {
   $_.Present -and ($_.ConfigManagerErrorCode -ne 0 -or $_.Status -ne 'OK')
 } | ForEach-Object {
   $ids = if ($_.HardwareID) { @($_.HardwareID | ForEach-Object { [string]$_ }) } else { @() }
@@ -296,7 +381,7 @@ $problem_devices = @(Get-CimInstance Win32_PnPEntity | Where-Object {
 })
 
 $classes = @('DISPLAY','NET','MEDIA','BLUETOOTH','SCSIADAPTER','HDC','CAMERA','BIOMETRIC')
-$key_drivers = @(Get-CimInstance Win32_PnPSignedDriver | Where-Object {
+$key_drivers = @($signed_records | Where-Object {
   $_.DeviceClass -in $classes -and $_.DeviceName
 } | ForEach-Object {
   [ordered]@{
@@ -310,6 +395,37 @@ $key_drivers = @(Get-CimInstance Win32_PnPSignedDriver | Where-Object {
   }
 })
 
+$signed = @{}
+foreach ($driver in $signed_records) {
+  if ($driver.DeviceID) { $signed[[string]$driver.DeviceID] = $driver }
+}
+$devices = @($pnp | Where-Object { $_.Present } | ForEach-Object {
+  $id = AsStr $_.PNPDeviceID
+  $driver = $signed[$id]
+  $hardware = if ($_.HardwareID) { @($_.HardwareID | ForEach-Object { [string]$_ }) } else { @() }
+  $compatible = if ($_.CompatibleID) { @($_.CompatibleID | ForEach-Object { [string]$_ }) } else { @() }
+  $installed = if ($driver) {
+    [ordered]@{
+      provider     = AsStr $driver.DriverProviderName
+      version      = AsStr $driver.DriverVersion
+      date         = AsDate $driver.DriverDate
+      inf_name     = AsStr $driver.InfName
+      manufacturer = AsStr $driver.Manufacturer
+    }
+  } else { $null }
+  [ordered]@{
+    instance_id     = $id
+    name            = if ($_.Name) { [string]$_.Name } else { AsStr $_.Description }
+    class           = AsStr $_.PNPClass
+    manufacturer    = AsStr $_.Manufacturer
+    hardware_ids    = $hardware
+    compatible_ids  = $compatible
+    status          = AsStr $_.Status
+    problem_code    = if ($null -eq $_.ConfigManagerErrorCode) { $null } else { [uint32]$_.ConfigManagerErrorCode }
+    installed_driver = $installed
+  }
+})
+
 [ordered]@{
   board           = $board
   cpus            = $cpus
@@ -317,6 +433,8 @@ $key_drivers = @(Get-CimInstance Win32_PnPSignedDriver | Where-Object {
   disks           = $disks
   problem_devices = $problem_devices
   key_drivers     = $key_drivers
+  devices         = $devices
+  inventory_errors = $inventory_errors
 } | ConvertTo-Json -Depth 6 -Compress
 "#;
 

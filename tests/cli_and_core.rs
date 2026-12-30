@@ -8,7 +8,8 @@ use wi_start_tool::cli::{
 use wi_start_tool::core::{
     apply_installer_plan, apply_plan, build_installer_plan, build_plan, format_hardware_human,
     format_scan_human, rollback_log, run_scan, Action, ActionCategory, ActionScope, Catalog,
-    Confirmations, InstallerBackend, InstallerRequest, OperationStatus, Plan, RegSnapshot,
+    device_is_firmware, device_is_problematic, Confirmations, InstallerBackend, InstallerRequest,
+    OperationStatus, Plan, RegSnapshot,
     Reversibility, RunLog, RunStorage, StateBackend, SystemInfo, SystemProbe,
     CATALOG_SCHEMA_VERSION,
 };
@@ -951,12 +952,37 @@ fn hardware_json_parsing_formatting_and_cli_parse() {
         "key_drivers": [
             {"device_class":"DISPLAY","device_name":"RTX 5070","manufacturer":"NVIDIA","provider":"NVIDIA","version":"32.0.16.2147","date":"2026-10-01","hardware_id":"PCI\\VEN_10DE"},
             {"device_class":"MEDIA","device_name":"HD Audio","manufacturer":"Microsoft","provider":"Microsoft","version":"10.0.26100","date":"2026-08-01","hardware_id":"HDAUDIO\\FUNC_01"}
-        ]
+        ],
+        "devices": [
+            {"instance_id":"PCI\\VEN_1234\\A","name":"Shared Adapter","class":"Other","manufacturer":"Vendor","hardware_ids":["PCI\\VEN_1234&DEV_5678"],"compatible_ids":["PCI\\CC_0200"],"status":"Error","problem_code":28,"installed_driver":null},
+            {"instance_id":"PCI\\VEN_1234\\B","name":"Shared Adapter","class":"Other","manufacturer":"Vendor","hardware_ids":["PCI\\VEN_1234&DEV_5678"],"compatible_ids":[],"status":"OK","problem_code":0,"installed_driver":{"provider":"Microsoft","version":"1.0","date":"2026-10-01","inf_name":"net.inf","manufacturer":"Microsoft"}},
+            {"instance_id":"UEFI\\RES_1234","name":"System Firmware","class":"Firmware","manufacturer":"Microsoft","hardware_ids":["UEFI\\RES_1234"],"compatible_ids":[],"status":"OK","problem_code":0,"installed_driver":null}
+        ],
+        "inventory_errors": ["Signed driver inventory unavailable"]
     }"#;
     let report = parse_hardware_json(raw).unwrap();
     assert_eq!(report.cpus.len(), 1);
     assert_eq!(report.problem_devices.len(), 1);
     assert_eq!(report.problem_devices[0].problem_code, 28);
+    assert_eq!(report.devices.len(), 3);
+    assert_eq!(report.devices[0].name, "Shared Adapter");
+    assert_eq!(report.devices[1].name, "Shared Adapter");
+    assert_eq!(report.devices[0].class, "Other");
+    assert!(report.devices[0].installed_driver.is_none());
+    assert_eq!(
+        report.devices[1]
+            .installed_driver
+            .as_ref()
+            .unwrap()
+            .provider,
+        "Microsoft"
+    );
+    assert!(!device_is_firmware(&report.devices[0]));
+    assert!(device_is_firmware(&report.devices[2]));
+    assert!(device_is_problematic(&report.devices[0]));
+    assert_eq!(report.inventory_errors, ["Signed driver inventory unavailable"]);
+    let legacy = parse_hardware_json(r#"{"board":{"product":"Legacy board"}}"#).unwrap();
+    assert!(legacy.devices.is_empty());
     assert!(is_generic_microsoft_driver("Microsoft"));
     assert!(!is_generic_microsoft_driver("NVIDIA"));
     let text = format_hardware_human(&report);

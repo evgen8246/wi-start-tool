@@ -41,3 +41,9 @@ jobs:
           if (-not $scan.schema_version -or -not $scan.actions.Count) {
             throw 'Missing scan schema or actions'
           }
+          $hardwareJson = & $exe hardware --json
+          if ($LASTEXITCODE -ne 0) { throw 'Hardware inventory failed' }
+          $hardware = $hardwareJson | ConvertFrom-Json
+          if (-not $hardware.schema_version -or $null -eq $hardware.devices) {
+            throw 'Missing PnP device inventory'
+          }
