@@ -1,6 +1,6 @@
 use std::io::IsTerminal;
 
-use crate::core::{run_scan, ScanResult, SystemProbe};
+use crate::core::{format_scan_human, run_scan, SystemProbe};
 use crate::platform::windows::WindowsProbe;
 use crate::storage::load_embedded_catalog;
 
@@ -125,7 +125,7 @@ pub fn run_with_probe<I: IntoIterator<Item = String>>(
                     }
                 }
             } else {
-                print_scan_human(&result);
+                println!("{}", format_scan_human(&result));
             }
             EXIT_OK
         }
@@ -146,27 +146,6 @@ pub fn run_with_probe<I: IntoIterator<Item = String>>(
             EXIT_NOT_IMPLEMENTED
         }
     }
-}
-
-fn print_scan_human(result: &ScanResult) {
-    let s = &result.system;
-    println!(
-        "OS: {} {} {} ({})",
-        s.os_name,
-        s.edition_id,
-        s.display_version,
-        s.full_build()
-    );
-    println!("Arch: {}", s.architecture);
-    println!("User SID: {}", s.user_sid);
-    println!("Elevated: {}", s.is_elevated);
-    println!("Target v1 supported: {}", s.is_supported_v1_target());
-    println!(
-        "Catalog v{} (schema {}): {} actions",
-        result.catalog_version,
-        result.schema_version,
-        result.actions.len()
-    );
 }
 
 fn print_help() {

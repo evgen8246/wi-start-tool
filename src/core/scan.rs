@@ -45,3 +45,37 @@ pub fn run_scan(probe: &dyn SystemProbe, catalog: &Catalog) -> Result<ScanResult
         actions,
     })
 }
+
+/// Shared human-readable scan summary used by both CLI and GUI.
+pub fn format_scan_human(result: &ScanResult) -> String {
+    let s = &result.system;
+    let mut out = format!(
+        "OS: {} {} {} ({})\nArch: {}\nUser SID: {}\nElevated: {}\nTarget v1 supported: {}\nCatalog v{} (schema {}): {} actions",
+        s.os_name,
+        s.edition_id,
+        s.display_version,
+        s.full_build(),
+        s.architecture,
+        s.user_sid,
+        s.is_elevated,
+        s.is_supported_v1_target(),
+        result.catalog_version,
+        result.schema_version,
+        result.actions.len()
+    );
+    for action in &result.actions {
+        let status = if action.applicable {
+            "applicable"
+        } else {
+            "skipped"
+        };
+        out.push_str(&format!(
+            "\n- {} [{}]: {}",
+            action.action_id, status, action.current_state
+        ));
+        if let Some(reason) = &action.skip_reason {
+            out.push_str(&format!(" ({reason})"));
+        }
+    }
+    out
+}

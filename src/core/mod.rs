@@ -2,4 +2,4 @@ pub mod model;
 pub mod scan;
 
 pub use model::*;
-pub use scan::{run_scan, SystemProbe};
+pub use scan::{format_scan_human, run_scan, SystemProbe};

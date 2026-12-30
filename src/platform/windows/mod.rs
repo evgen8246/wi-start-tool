@@ -87,7 +87,7 @@ mod win32 {
             RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,
                 w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
-                0,
+                Some(0),
                 KEY_READ,
                 &mut key,
             )
@@ -163,7 +163,7 @@ mod win32 {
         let sid = unsafe { sid_ptr.to_string() }
             .map_err(|e| format!("invalid UTF-16 SID string: {e}"));
         unsafe {
-            let _ = LocalFree(HLOCAL(sid_ptr.0 as *mut _));
+            let _ = LocalFree(Some(HLOCAL(sid_ptr.0 as *mut _)));
         }
         sid
     }

@@ -3,9 +3,9 @@ use wi_start_tool::cli::{
     EXIT_USAGE,
 };
 use wi_start_tool::core::{
-    run_scan, Action, ActionCategory, ActionScope, Catalog, OperationResult, OperationStatus,
-    Plan, PlanItem, Reversibility, RunLog, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
-    PLAN_SCHEMA_VERSION, RUN_LOG_SCHEMA_VERSION,
+    format_scan_human, run_scan, Action, ActionCategory, ActionScope, Catalog, OperationResult,
+    OperationStatus, Plan, PlanItem, Reversibility, RunLog, SystemInfo, SystemProbe,
+    CATALOG_SCHEMA_VERSION, PLAN_SCHEMA_VERSION, RUN_LOG_SCHEMA_VERSION,
 };
 use wi_start_tool::platform::windows::os_name_from_build;
 use wi_start_tool::storage::{
@@ -72,6 +72,9 @@ fn embedded_catalog_and_models_roundtrip_with_schema_version() {
     assert!(!scan.actions[0].applicable);
     let scan_json = serde_json::to_string(&scan).unwrap();
     assert_eq!(parse_scan_result(&scan_json).unwrap(), scan);
+    let summary = format_scan_human(&scan);
+    assert!(summary.contains("OS: Windows 11 Professional 26H2 (26300.10251)"));
+    assert!(summary.contains("privacy-advertising-id [skipped]: unknown"));
 
     let plan = Plan {
         schema_version: PLAN_SCHEMA_VERSION,
