@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,9 +29,82 @@ pub fn detect_kind(path: &Path) -> Result<InstallerKind, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExeFramework {
+    InnoSetup,
+    Nsis,
+    WixBurn,
+}
+
+impl ExeFramework {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExeFramework::InnoSetup => "Inno Setup",
+            ExeFramework::Nsis => "NSIS",
+            ExeFramework::WixBurn => "WiX Burn",
+        }
+    }
+
+    pub fn silent_args(self) -> &'static [&'static str] {
+        match self {
+            ExeFramework::InnoSetup => &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+            ExeFramework::Nsis => &["/S"],
+            ExeFramework::WixBurn => &["/quiet", "/norestart"],
+        }
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Detects known Windows installer frameworks by embedded binary markers.
+pub fn detect_exe_framework_from_bytes(bytes: &[u8]) -> Option<ExeFramework> {
+    if contains_subslice(bytes, b"Inno Setup Setup Data")
+        || contains_subslice(bytes, b"Inno Setup Messages")
+    {
+        return Some(ExeFramework::InnoSetup);
+    }
+    if contains_subslice(bytes, b"NullsoftInst") {
+        return Some(ExeFramework::Nsis);
+    }
+    if contains_subslice(bytes, b".wixburn") || contains_subslice(bytes, b"WixBundle") {
+        return Some(ExeFramework::WixBurn);
+    }
+    None
+}
+
+/// Streams a local EXE file in bounded chunks to detect its installer engine.
+pub fn detect_exe_framework(path: &Path) -> Option<ExeFramework> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut overlap: Vec<u8> = Vec::with_capacity(64);
+    let mut window = Vec::with_capacity(buf.len() + 64);
+    let mut scanned = 0usize;
+    const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+
+    while scanned < MAX_SCAN_BYTES {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        window.clear();
+        window.extend_from_slice(&overlap);
+        window.extend_from_slice(&buf[..n]);
+        if let Some(fw) = detect_exe_framework_from_bytes(&window) {
+            return Some(fw);
+        }
+        let keep = window.len().min(64);
+        overlap.clear();
+        overlap.extend_from_slice(&window[window.len() - keep..]);
+        scanned += n;
+    }
+    None
+}
+
 /// Resolves safe silent arguments.
 /// MSI always uses /qn /norestart.
-/// EXE requires explicit user arguments unless the exact installer is recognized.
+/// EXE uses explicit user arguments if provided, or auto-detected engine flags (Inno Setup / NSIS / WiX Burn).
 pub fn resolve_silent_args(
     path: &Path,
     user_args: &[String],
@@ -51,8 +125,14 @@ pub fn resolve_silent_args(
             if !user_args.is_empty() {
                 return Ok((InstallerKind::Exe, user_args.to_vec()));
             }
+            if let Some(fw) = detect_exe_framework(path) {
+                return Ok((
+                    InstallerKind::Exe,
+                    fw.silent_args().iter().map(|s| s.to_string()).collect(),
+                ));
+            }
             Err(
-                "unknown silent mode for EXE: provide explicit silent arguments".to_string(),
+                "unknown silent mode for EXE: engine not recognized (provide explicit silent arguments)".to_string(),
             )
         }
     }

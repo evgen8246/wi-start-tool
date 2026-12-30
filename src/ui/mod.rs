@@ -9,7 +9,8 @@ use crate::core::{
     InstallerRequest, Plan, RunLog, RunStorage, ScanResult,
 };
 use crate::platform::windows::installer::{
-    interpret_exit_code, request_system_reboot, resolve_silent_args, WindowsInstallerBackend,
+    detect_exe_framework, interpret_exit_code, request_system_reboot, resolve_silent_args,
+    WindowsInstallerBackend,
 };
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
@@ -389,9 +390,20 @@ impl AppState {
             if self.installer_requests.iter().any(|r| r.path == path_str) {
                 continue;
             }
+            let auto_args: Vec<String> = if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            {
+                detect_exe_framework(path)
+                    .map(|fw| fw.silent_args().iter().map(|s| s.to_string()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             self.installer_requests.push(InstallerRequest {
                 path: path_str,
-                args: Vec::new(),
+                args: auto_args,
                 requires_reboot_before: false,
             });
             added += 1;
@@ -852,13 +864,24 @@ impl AppState {
             ui.horizontal(|ui| {
                 let can_add = !self.installer_path_input.trim().is_empty();
                 if pill_button(ui, "Добавить пакет", p.cta_bg, p.cta_fg, can_add).clicked() {
-                    let args: Vec<String> = self
+                    let mut args: Vec<String> = self
                         .installer_args_input
                         .split_whitespace()
                         .map(String::from)
                         .collect();
+                    let p_str = self.installer_path_input.trim().to_string();
+                    if args.is_empty()
+                        && std::path::Path::new(&p_str)
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                    {
+                        if let Some(fw) = detect_exe_framework(std::path::Path::new(&p_str)) {
+                            args = fw.silent_args().iter().map(|s| s.to_string()).collect();
+                        }
+                    }
                     self.installer_requests.push(InstallerRequest {
-                        path: self.installer_path_input.trim().to_string(),
+                        path: p_str,
                         args,
                         requires_reboot_before: self.installer_defer_reboot,
                     });
@@ -920,11 +943,20 @@ impl AppState {
                     });
                     ui.horizontal(|ui| {
                         if is_exe {
-                            ui.label(RichText::new("   Аргументы EXE:").size(11.5).color(p.text_muted));
+                            let hint = if req.args.is_empty() {
+                                "тип EXE не определён — укажите аргументы".to_string()
+                            } else {
+                                "готово к тихой установке".to_string()
+                            };
+                            ui.label(
+                                RichText::new("   Аргументы EXE:")
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
                             let mut args_str = req.args.join(" ");
                             if ui
                                 .add_sized(
-                                    [200.0, 22.0],
+                                    [240.0, 22.0],
                                     egui::TextEdit::singleline(&mut args_str)
                                         .hint_text("/VERYSILENT /S"),
                                 )
@@ -933,6 +965,7 @@ impl AppState {
                                 req.args = args_str.split_whitespace().map(String::from).collect();
                                 edited = true;
                             }
+                            ui.label(RichText::new(hint).size(11.0).color(p.text_muted));
                         } else {
                             ui.label(
                                 RichText::new("   MSI: автоматически /qn /norestart")

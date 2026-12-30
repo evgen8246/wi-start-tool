@@ -18,7 +18,9 @@ use wi_start_tool::platform::windows::appx::{
 use wi_start_tool::platform::windows::cleanup::{
     clean_dir, estimate_dir, is_within_root, parse_dism_cleanup_recommended,
 };
-use wi_start_tool::platform::windows::installer::{interpret_exit_code, resolve_silent_args};
+use wi_start_tool::platform::windows::installer::{
+    detect_exe_framework_from_bytes, interpret_exit_code, resolve_silent_args, ExeFramework,
+};
 use wi_start_tool::platform::windows::{os_name_from_build, policy_value_conflicts};
 use wi_start_tool::storage::{load_embedded_catalog, parse_catalog, FileStorage};
 
@@ -909,6 +911,26 @@ fn appx_batch_evaluation_and_policy_value_conflicts_and_per_file_install_args() 
     };
     storage.save_log(&rollbackable).unwrap();
     storage.save_log(&install_only).unwrap();
+    assert_eq!(
+        detect_exe_framework_from_bytes(b"...Inno Setup Setup Data (6.2)..."),
+        Some(ExeFramework::InnoSetup)
+    );
+    assert_eq!(
+        detect_exe_framework_from_bytes(b"...NullsoftInst..."),
+        Some(ExeFramework::Nsis)
+    );
+    assert_eq!(
+        detect_exe_framework_from_bytes(b"....wixburn..."),
+        Some(ExeFramework::WixBurn)
+    );
+    assert_eq!(detect_exe_framework_from_bytes(b"plain unknown binary"), None);
+
+    let tmp_inno = std::env::temp_dir().join(format!("wi-inno-test-{}.exe", std::process::id()));
+    std::fs::write(&tmp_inno, b"MZ...padding...Inno Setup Setup Data...").unwrap();
+    let (_, inno_args) = resolve_silent_args(&tmp_inno, &[]).unwrap();
+    assert_eq!(inno_args, vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
+    let _ = std::fs::remove_file(&tmp_inno);
+
     assert_eq!(
         storage.latest_applied_log().unwrap().map(|l| l.plan_id),
         Some("plan-privacy-1".into())
