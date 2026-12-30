@@ -65,13 +65,18 @@ pub fn validate_vendor_download(evidence: &VendorDownloadEvidence<'_>) -> Result
 
 impl VendorDownloadEvidence<'_> {
     fn signer_matches_vendor(&self) -> bool {
-        let expected = match self.vendor {
-            DriverVendor::Amd => "Advanced Micro Devices, Inc.",
-            DriverVendor::Nvidia => "NVIDIA Corporation",
-            DriverVendor::Intel => "Intel Corporation",
-            DriverVendor::Realtek => "Realtek Semiconductor Corp.",
-        };
-        self.signer.trim().eq_ignore_ascii_case(expected)
+        self.signer
+            .trim()
+            .eq_ignore_ascii_case(expected_vendor_signer(self.vendor))
+    }
+}
+
+pub fn expected_vendor_signer(vendor: DriverVendor) -> &'static str {
+    match vendor {
+        DriverVendor::Amd => "Advanced Micro Devices, Inc.",
+        DriverVendor::Nvidia => "NVIDIA Corporation",
+        DriverVendor::Intel => "Intel Corporation",
+        DriverVendor::Realtek => "Realtek Semiconductor Corp.",
     }
 }
 

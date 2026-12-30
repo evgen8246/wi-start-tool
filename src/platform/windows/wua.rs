@@ -2,7 +2,8 @@ use serde::Deserialize;
 
 use crate::core::{
     validate_wua_search, DriverDevice, DriverExecutionContext, DriverInstallOutcome,
-    DriverQueueBackend, DriverSource, DriverUpdate, HardwareDevice, InstalledDriver,
+    DriverPackageDescriptor, DriverPlanItem, DriverQueueBackend, DriverSource, DriverUpdate,
+    HardwareDevice, InstalledDriver,
     RestorePointEvidence, UpdateIdentity, WuaSearchResult,
 };
 
@@ -132,7 +133,13 @@ impl DriverQueueBackend for WindowsDriverQueueBackend {
         use crate::core::SystemProbe;
         let system = super::WindowsProbe.detect_system()?;
         let inventory = super::hardware::probe_hardware()?.devices;
-        let search = WindowsUpdateBackend.search_driver_updates()?;
+        let search = WindowsUpdateBackend
+            .search_driver_updates()
+            .unwrap_or(WuaSearchResult {
+                result_code: 2,
+                warnings: Vec::new(),
+                updates: Vec::new(),
+            });
         Ok(DriverExecutionContext {
             system,
             inventory,
@@ -140,14 +147,22 @@ impl DriverQueueBackend for WindowsDriverQueueBackend {
         })
     }
 
-    fn verify_source(
-        &self,
-        _candidate: &DriverUpdate,
-        source: &DriverSource,
-    ) -> Result<(), String> {
-        match source {
-            DriverSource::WindowsUpdate => Ok(()),
-            _ => Err("this execution adapter accepts only Windows Update candidates".into()),
+    fn verify_source(&self, item: &DriverPlanItem) -> Result<(), String> {
+        match &item.source {
+            DriverSource::WindowsUpdate if item.manual_package.is_none() => Ok(()),
+            DriverSource::Manual => {
+                let package = item.manual_package.as_ref().ok_or_else(|| {
+                    "manual driver plan has no package descriptor".to_string()
+                })?;
+                let verified = super::driver_security::WindowsDriverSecurity
+                    .verify_signed_package_live(&package.path, &package.expected_publisher)?;
+                if !verified.sha256.eq_ignore_ascii_case(&package.sha256) {
+                    return Err("manual driver file changed after planning".into());
+                }
+                Ok(())
+            }
+            DriverSource::Vendor { .. } => Err("direct vendor package installs are not configured".into()),
+            _ => Err("driver source and package descriptor do not match".into()),
         }
     }
 
@@ -155,13 +170,68 @@ impl DriverQueueBackend for WindowsDriverQueueBackend {
         super::driver_security::WindowsDriverSecurity.create_restore_point(description)
     }
 
-    fn install(
-        &self,
-        candidate: &DriverUpdate,
-        targets: &[HardwareDevice],
-    ) -> Result<DriverInstallOutcome, String> {
-        WindowsUpdateBackend.install_driver_update(candidate, targets)
+    fn install(&self, item: &DriverPlanItem) -> Result<DriverInstallOutcome, String> {
+        match item.source {
+            DriverSource::WindowsUpdate => {
+                WindowsUpdateBackend.install_driver_update(&item.candidate, &item.targets)
+            }
+            DriverSource::Manual => install_manual_driver_package(item),
+            DriverSource::Vendor { .. } => {
+                Err("direct vendor package installs are not configured".into())
+            }
+        }
     }
+}
+
+fn install_manual_driver_package(item: &DriverPlanItem) -> Result<DriverInstallOutcome, String> {
+    use crate::core::InstallerBackend;
+    use crate::platform::windows::installer::{interpret_exit_code, resolve_silent_args, WindowsInstallerBackend};
+    use std::path::Path;
+    let package: &DriverPackageDescriptor = item
+        .manual_package
+        .as_ref()
+        .ok_or_else(|| "manual driver plan has no package descriptor".to_string())?;
+    let verified = super::driver_security::WindowsDriverSecurity
+        .verify_signed_package_live(&package.path, &package.expected_publisher)?;
+    if !verified.sha256.eq_ignore_ascii_case(&package.sha256) {
+        return Err("manual driver file changed after confirmation".into());
+    }
+    let (_, args) = resolve_silent_args(Path::new(&package.path), &package.args)?;
+    let code = WindowsInstallerBackend.execute(&package.path, &args)?;
+    let (installer_succeeded, reboot_required) = interpret_exit_code(code);
+    let inventory = super::hardware::probe_hardware()?.devices;
+    let after: Vec<_> = item
+        .targets
+        .iter()
+        .filter_map(|target| {
+            inventory
+                .iter()
+                .find(|device| device.instance_id.eq_ignore_ascii_case(&target.instance_id))
+                .cloned()
+        })
+        .collect();
+    let targets_verified = item.targets.iter().all(|target| {
+        after.iter().any(|device| {
+            device.instance_id.eq_ignore_ascii_case(&target.instance_id)
+                && device.status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("OK"))
+                && device.problem_code.unwrap_or(0) == 0
+                && device.installed_driver.is_some()
+                && device.installed_driver != target.installed_driver
+        })
+    });
+    let succeeded = installer_succeeded && targets_verified;
+    Ok(DriverInstallOutcome {
+        succeeded,
+        file_sha256: vec![verified.sha256],
+        hresult: Some(code),
+        reboot_required,
+        reason: (!succeeded).then(|| if !installer_succeeded {
+            format!("vendor installer exited with code {code}")
+        } else {
+            "installer completed, but PnP did not confirm a changed healthy driver".into()
+        }),
+        after,
+    })
 }
 
 pub trait WuaCommandRunner {

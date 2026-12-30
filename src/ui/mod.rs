@@ -5,12 +5,14 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::core::{
-    apply_driver_plan_with_progress, apply_installer_plan, apply_plan, build_installer_plan, build_plan,
+    apply_driver_plan_with_progress, apply_installer_plan, apply_plan, build_driver_plan,
+    build_installer_plan, build_manual_driver_plan, build_plan,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
-    build_driver_plan, irreversible_items, reboot_behavior_label, rollback_log, run_scan,
+    expected_vendor_signer, irreversible_items, reboot_behavior_label, rollback_log, run_scan,
     update_contains_firmware,
     Action, ActionCategory, Catalog, Confirmations, DriverLog, DriverPlan, DriverQueueStorage, DriverUpdate,
-    detect_driver_vendor, official_support_page, DriverQueueProgress, DriverVendor, HardwareReport, InstallerRequest,
+    detect_driver_vendor, official_support_page, DriverPackageDescriptor, DriverQueueProgress,
+    DriverVendor, HardwareReport, InstallerRequest,
     Plan, RunLog, RunStorage, ScanResult, SystemProbe,
     UpdateIdentity, WuaSearchResult,
 };
@@ -20,6 +22,7 @@ use crate::platform::windows::installer::{
     WindowsInstallerBackend,
 };
 use crate::platform::windows::wua::{WindowsDriverQueueBackend, WindowsUpdateBackend};
+use crate::platform::windows::driver_security::WindowsDriverSecurity;
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
 
@@ -182,6 +185,8 @@ struct AppState {
     selected_driver_updates: Vec<(String, u32)>,
     driver_plan: Option<DriverPlan>,
     driver_plan_confirmed: bool,
+    manual_driver_path_input: String,
+    manual_driver_target: Option<String>,
     driver_queue_receiver: Option<Receiver<DriverQueueMessage>>,
     driver_queue_in_progress: bool,
     status: String,
@@ -226,6 +231,8 @@ impl AppState {
             selected_driver_updates: Vec::new(),
             driver_plan: None,
             driver_plan_confirmed: false,
+            manual_driver_path_input: String::new(),
+            manual_driver_target: None,
             driver_queue_receiver: None,
             driver_queue_in_progress: false,
             status: String::new(),
@@ -531,6 +538,119 @@ impl AppState {
         }
     }
 
+    fn add_manual_driver_package(&mut self) {
+        use std::path::Path;
+        let Some(hardware) = self.hardware.as_ref() else {
+            self.status = "Сначала обновите инвентаризацию устройств.".into();
+            return;
+        };
+        let Some(target_id) = self.manual_driver_target.as_deref() else {
+            self.status = "Выберите целевое устройство для ручного пакета.".into();
+            return;
+        };
+        let Some(target) = hardware
+            .devices
+            .iter()
+            .find(|device| device.instance_id.eq_ignore_ascii_case(target_id))
+        else {
+            self.status = "Выбранное устройство больше не найдено.".into();
+            return;
+        };
+        let Some(vendor) = detect_driver_vendor(
+            target
+                .installed_driver
+                .as_ref()
+                .map(|driver| driver.provider.as_str())
+                .unwrap_or(&target.manufacturer),
+        ) else {
+            self.status = "Для ручного пакета нужен однозначно распознанный AMD, NVIDIA, Intel или Realtek.".into();
+            return;
+        };
+        let path = self.manual_driver_path_input.trim();
+        if !Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        {
+            self.status = "Укажите путь к EXE драйвера.".into();
+            return;
+        }
+        let expected_publisher = expected_vendor_signer(vendor);
+        let verified = match WindowsDriverSecurity.verify_signed_package_live(path, expected_publisher) {
+            Ok(verified) => verified,
+            Err(error) => {
+                self.status = format!("Подпись ручного пакета не прошла проверку: {error}");
+                return;
+            }
+        };
+        let args = match resolve_silent_args(Path::new(path), &[]) {
+            Ok((_, args)) => args,
+            Err(error) => {
+                self.status = format!("Нет безопасного тихого режима для этого EXE: {error}");
+                return;
+            }
+        };
+        let package = DriverPackageDescriptor {
+            path: path.to_string(),
+            expected_publisher: expected_publisher.to_string(),
+            sha256: verified.sha256,
+            args,
+        };
+        let system = match WindowsProbe.detect_system() {
+            Ok(system) => system,
+            Err(error) => {
+                self.status = format!("Не удалось проверить систему: {error}");
+                return;
+            }
+        };
+        let mut manual_plan = match build_manual_driver_plan(
+            &system,
+            &hardware.devices,
+            target_id,
+            package,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.status = format!("Ручной пакет отклонён: {error}");
+                return;
+            }
+        };
+        if let Some(mut existing) = self.driver_plan.take() {
+            if existing.target_build != manual_plan.target_build
+                || existing.target_user_sid != manual_plan.target_user_sid
+                || existing.items.iter().any(|item| {
+                    item.targets.iter().any(|device| {
+                        device.instance_id.eq_ignore_ascii_case(target_id)
+                    })
+                })
+            {
+                self.driver_plan = Some(existing);
+                self.status = "Ручной пакет конфликтует с текущим планом или целевым устройством.".into();
+                return;
+            }
+            let mut item = manual_plan.items.remove(0);
+            item.order = existing.items.len() as u32;
+            existing.items.push(item);
+            manual_plan = existing;
+        }
+        let Some(storage) = self.storage.as_ref() else {
+            self.status = "Хранилище планов драйверов недоступно.".into();
+            return;
+        };
+        match storage.save_driver_plan(&manual_plan) {
+            Ok(()) => {
+                self.driver_plan = Some(manual_plan);
+                self.driver_plan_confirmed = false;
+                self.status = "Подписанный ручной драйвер привязан к устройству. Проверьте и подтвердите весь план.".into();
+            }
+            Err(error) => {
+                self.driver_plan = None;
+                self.driver_plan_confirmed = false;
+                self.status = format!("Не удалось сохранить ручной план: {error}");
+            }
+        }
+    }
+
     fn start_driver_queue(&mut self, ctx: &egui::Context) {
         if self.driver_queue_in_progress || !self.driver_plan_confirmed {
             return;
@@ -614,6 +734,7 @@ impl AppState {
             return;
         }
         let mut added = 0usize;
+        let mut manual_driver_added = 0usize;
         let mut ignored = 0usize;
         for file in dropped {
             let path = file.path();
@@ -626,6 +747,16 @@ impl AppState {
                 continue;
             }
             let path_str = path.to_string_lossy().to_string();
+            if self.tab == Tab::Hardware
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            {
+                self.manual_driver_path_input = path_str;
+                manual_driver_added += 1;
+                continue;
+            }
             if self.installer_requests.iter().any(|r| r.path == path_str) {
                 continue;
             }
@@ -656,6 +787,8 @@ impl AppState {
             } else {
                 format!("Добавлено установщиков: {added}. Укажите аргументы для EXE и постройте очередь.")
             };
+        } else if manual_driver_added > 0 {
+            self.status = format!("EXE добавлен как кандидат ручного драйвера ({manual_driver_added}). Выберите устройство и проверьте подпись перед добавлением в план.");
         } else if ignored > 0 {
             self.status = format!("Пропущено файлов: {ignored} (поддерживаются только .msi и .exe).");
         }
@@ -1362,6 +1495,7 @@ impl AppState {
         if let Some(result) = self.driver_search.clone() {
             self.render_driver_candidates(ui, p, &result);
         }
+        self.render_manual_driver_import(ui, p);
 
         if let Some(err) = &self.hardware_error {
             ui.add_space(8.0);
@@ -2092,11 +2226,23 @@ impl AppState {
                         .map(|bytes| format!("{} МБ", bytes / 1_048_576))
                         .unwrap_or_else(|| "неизвестен".to_string());
                     let reboot = reboot_behavior_label(item.candidate.reboot_behavior.as_deref());
+                    let source_label = match &item.source {
+                        crate::core::DriverSource::WindowsUpdate => "Windows Update".to_string(),
+                        crate::core::DriverSource::Vendor { name } => format!("Vendor: {name}"),
+                        crate::core::DriverSource::Manual => format!(
+                            "Ручной EXE · {}",
+                            item.manual_package
+                                .as_ref()
+                                .map(|package| package.expected_publisher.as_str())
+                                .unwrap_or("издатель неизвестен")
+                        ),
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "{}. {} · Windows Update · UpdateID {} r{} · размер {} · перезагрузка {}",
+                            "{}. {} · {} · UpdateID {} r{} · размер {} · перезагрузка {}",
                             item.order + 1,
                             item.candidate.title,
+                            source_label,
                             item.candidate.identity.update_id,
                             item.candidate.identity.revision,
                             size,
@@ -2122,6 +2268,64 @@ impl AppState {
             }
             if self.driver_queue_in_progress {
                 ui.label(RichText::new("Очередь выполняется в фоне; не выключайте компьютер.").size(11.0).color(p.warn_fg));
+            }
+        });
+    }
+
+    fn render_manual_driver_import(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let devices: Vec<_> = self
+            .hardware
+            .as_ref()
+            .map(|report| {
+                report
+                    .devices
+                    .iter()
+                    .filter(|device| !crate::core::device_is_firmware(device))
+                    .map(|device| {
+                        (
+                            device.instance_id.clone(),
+                            format!("{} · {} · {}", device.name, device.class, device.instance_id),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        card_frame(p).show(ui, |ui| {
+            ui.label(RichText::new("Ручной подписанный драйвер").strong().color(p.text));
+            ui.label(RichText::new("Скачайте EXE только с официальной страницы. Пакет привязывается к одному устройству и проходит проверку подписи, издателя, SHA-256, тихих аргументов и точки восстановления.").size(11.0).color(p.text_muted));
+            ui.horizontal_wrapped(|ui| {
+                for page in crate::core::VENDOR_SUPPORT_PAGES {
+                    ui.hyperlink_to(format!("{} support", page.display_name), page.url);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Путь к EXE:");
+                ui.text_edit_singleline(&mut self.manual_driver_path_input);
+            });
+            if self.manual_driver_target.as_ref().is_some_and(|id| !devices.iter().any(|(candidate, _)| candidate == id)) {
+                self.manual_driver_target = None;
+            }
+            egui::ComboBox::from_id_salt("manual-driver-target")
+                .selected_text(
+                    self.manual_driver_target
+                        .as_ref()
+                        .and_then(|id| devices.iter().find(|(candidate, _)| candidate == id))
+                        .map(|(_, label)| label.as_str())
+                        .unwrap_or("Выберите целевое устройство"),
+                )
+                .show_ui(ui, |ui| {
+                    for (id, label) in &devices {
+                        ui.selectable_value(&mut self.manual_driver_target, Some(id.clone()), label);
+                    }
+                });
+            let can_add = !self.manual_driver_path_input.trim().is_empty()
+                && self.manual_driver_target.is_some()
+                && !self.driver_queue_in_progress;
+            if pill_button(ui, "Проверить и добавить в план драйверов", p.cta_secondary_bg, p.cta_secondary_fg, can_add).clicked() {
+                self.add_manual_driver_package();
+            }
+            if devices.is_empty() {
+                ui.label(RichText::new("Сначала выполните проверку железа и выберите устройство.").size(10.5).color(p.warn_fg));
             }
         });
     }

@@ -490,6 +490,7 @@ fn driver_plan_and_log_storage_are_versioned_and_separate_from_legacy_logs() {
             source: DriverSource::WindowsUpdate,
             candidate,
             targets: vec![target.clone()],
+            manual_package: None,
         }],
     };
     let log = DriverLog {

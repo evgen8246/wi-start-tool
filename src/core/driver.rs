@@ -83,11 +83,21 @@ pub enum DriverSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverPackageDescriptor {
+    pub path: String,
+    pub expected_publisher: String,
+    pub sha256: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverPlanItem {
     pub order: u32,
     pub source: DriverSource,
     pub candidate: DriverUpdate,
     pub targets: Vec<HardwareDevice>,
+    #[serde(default)]
+    pub manual_package: Option<DriverPackageDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,13 +178,9 @@ pub enum DriverQueueProgress {
 
 pub trait DriverQueueBackend {
     fn current_context(&self) -> Result<DriverExecutionContext, String>;
-    fn verify_source(&self, candidate: &DriverUpdate, source: &DriverSource) -> Result<(), String>;
+    fn verify_source(&self, item: &DriverPlanItem) -> Result<(), String>;
     fn create_restore_point(&self, description: &str) -> Result<RestorePointEvidence, String>;
-    fn install(
-        &self,
-        candidate: &DriverUpdate,
-        targets: &[HardwareDevice],
-    ) -> Result<DriverInstallOutcome, String>;
+    fn install(&self, item: &DriverPlanItem) -> Result<DriverInstallOutcome, String>;
 }
 
 pub trait DriverQueueStorage {
@@ -243,7 +249,7 @@ pub fn apply_driver_plan_with_progress(
     progress(DriverQueueProgress::VerifyingSources);
     let mut source_errors = Vec::with_capacity(plan.items.len());
     for item in &plan.items {
-        source_errors.push(backend.verify_source(&item.candidate, &item.source).err());
+        source_errors.push(backend.verify_source(item).err());
     }
     let mut ready_items = Vec::new();
     for (index, error) in source_errors.into_iter().enumerate() {
@@ -294,7 +300,7 @@ pub fn apply_driver_plan_with_progress(
             title: item.candidate.title.clone(),
         });
         let operation = &mut log.operations[index];
-        match backend.install(&item.candidate, &item.targets) {
+        match backend.install(item) {
             Ok(outcome) => {
                 operation.status = if outcome.succeeded {
                     DriverOperationStatus::Succeeded
@@ -424,6 +430,7 @@ pub fn build_driver_plan(
             source: DriverSource::WindowsUpdate,
             candidate: candidate.clone(),
             targets,
+            manual_package: None,
         });
     }
     Ok(DriverPlan {
@@ -432,6 +439,69 @@ pub fn build_driver_plan(
         target_build: system.full_build(),
         target_user_sid: system.user_sid.clone(),
         items,
+    })
+}
+
+pub fn build_manual_driver_plan(
+    system: &SystemInfo,
+    inventory: &[HardwareDevice],
+    target_instance_id: &str,
+    package: DriverPackageDescriptor,
+) -> Result<DriverPlan, String> {
+    if package.path.trim().is_empty()
+        || package.expected_publisher.trim().is_empty()
+        || !is_sha256(&package.sha256)
+    {
+        return Err("manual driver package needs a path, publisher, and SHA-256".into());
+    }
+    let matches: Vec<_> = inventory
+        .iter()
+        .filter(|device| device.instance_id.eq_ignore_ascii_case(target_instance_id))
+        .collect();
+    let [target] = matches.as_slice() else {
+        return Err("manual driver target is missing or ambiguous".into());
+    };
+    if device_is_firmware(target) {
+        return Err("manual driver target is Firmware or UEFI".into());
+    }
+    let candidate = DriverUpdate {
+        identity: UpdateIdentity {
+            update_id: format!("manual:{}", package.sha256.to_ascii_uppercase()),
+            revision: 1,
+        },
+        title: format!("Manual driver package: {}", package.path),
+        devices: vec![DriverDevice {
+            instance_id: target.instance_id.clone(),
+            hardware_ids: target.hardware_ids.clone(),
+            class: target.class.clone(),
+            model: target.name.clone(),
+            provider: package.expected_publisher.clone(),
+            version: String::new(),
+            date: String::new(),
+            inf_name: String::new(),
+            problem_code: target.problem_code,
+            status: target.status.clone(),
+        }],
+        components: Vec::new(),
+        firmware_class: false,
+        downloaded: true,
+        eula_accepted: true,
+        eula_text: None,
+        max_download_bytes: None,
+        reboot_behavior: None,
+    };
+    Ok(DriverPlan {
+        schema_version: DRIVER_PLAN_SCHEMA_VERSION,
+        plan_id: driver_plan_id(),
+        target_build: system.full_build(),
+        target_user_sid: system.user_sid.clone(),
+        items: vec![DriverPlanItem {
+            order: 0,
+            source: DriverSource::Manual,
+            candidate,
+            targets: vec![(*target).clone()],
+            manual_package: Some(package),
+        }],
     })
 }
 
@@ -458,14 +528,77 @@ pub fn validate_driver_plan(
     {
         return Err("driver plan order is invalid".to_string());
     }
-    let selected: Vec<_> = plan
-        .items
-        .iter()
-        .map(|item| item.candidate.identity.clone())
-        .collect();
-    let current = build_driver_plan(system, inventory, search, &selected)?;
-    if plan.items != current.items {
-        return Err("driver plan metadata, device state, or package order changed".to_string());
+    let has_wua = plan.items.iter().any(|item| item.source == DriverSource::WindowsUpdate);
+    if has_wua {
+        validate_wua_search(search)?;
+    }
+    let mut used_devices = HashSet::new();
+    for (index, item) in plan.items.iter().enumerate() {
+        if item.order != index as u32 || item.targets.is_empty() {
+            return Err("driver plan order or target set is invalid".into());
+        }
+        match &item.source {
+            DriverSource::WindowsUpdate => {
+                if item.manual_package.is_some() {
+                    return Err("Windows Update plan unexpectedly contains a manual package".into());
+                }
+                let rebuilt = build_driver_plan(
+                    system,
+                    inventory,
+                    search,
+                    std::slice::from_ref(&item.candidate.identity),
+                )?;
+                let current = &rebuilt.items[0];
+                if item.candidate != current.candidate || item.targets != current.targets {
+                    return Err("driver plan metadata or device state changed".into());
+                }
+            }
+            DriverSource::Manual => {
+                let package = item
+                    .manual_package
+                    .as_ref()
+                    .ok_or_else(|| "manual driver plan has no package descriptor".to_string())?;
+                if package.path.trim().is_empty()
+                    || package.expected_publisher.trim().is_empty()
+                    || !is_sha256(&package.sha256)
+                    || !item.candidate.identity.update_id.eq_ignore_ascii_case(&format!(
+                        "manual:{}",
+                        package.sha256
+                    ))
+                    || item.candidate.identity.revision != 1
+                    || update_contains_firmware(&item.candidate)
+                {
+                    return Err("manual driver package identity or metadata changed".into());
+                }
+                if item.targets.len() != 1
+                    || item.candidate.devices.len() != 1
+                    || item.candidate.devices[0].instance_id
+                        != item.targets[0].instance_id
+                    || item.candidate.devices[0].provider != package.expected_publisher
+                {
+                    return Err("manual driver plan must bind one package to one device".into());
+                }
+                let current = inventory
+                    .iter()
+                    .find(|device| {
+                        device
+                            .instance_id
+                            .eq_ignore_ascii_case(&item.targets[0].instance_id)
+                    })
+                    .ok_or_else(|| "manual driver target disappeared".to_string())?;
+                if current != &item.targets[0] || device_is_firmware(current) {
+                    return Err("manual driver target state changed or is Firmware".into());
+                }
+            }
+            DriverSource::Vendor { .. } => {
+                return Err("vendor direct packages are not enabled in this build".into());
+            }
+        }
+        for target in &item.targets {
+            if !used_devices.insert(target.instance_id.to_ascii_uppercase()) {
+                return Err(format!("multiple selected packages target {}", target.instance_id));
+            }
+        }
     }
     Ok(())
 }
@@ -1019,6 +1152,76 @@ mod tests {
         assert!(build_driver_plan(&system, &inventory, &two, &[identity(1), identity(1)]).is_err());
     }
 
+    #[test]
+    fn manual_driver_plan_binds_signed_file_identity_and_one_pnp_target() {
+        let (_, context) = two_target_plan();
+        let package = DriverPackageDescriptor {
+            path: "C:\\Drivers\\vendor.exe".into(),
+            expected_publisher: "NVIDIA Corporation".into(),
+            sha256: "A".repeat(64),
+            args: vec!["/s".into(), "/noreboot".into()],
+        };
+        let plan = build_manual_driver_plan(
+            &context.system,
+            &context.inventory,
+            "PCI\\GPU\\A",
+            package,
+        )
+        .unwrap();
+        assert_eq!(plan.items[0].source, DriverSource::Manual);
+        assert_eq!(plan.items[0].targets[0].instance_id, "PCI\\GPU\\A");
+        assert!(validate_driver_plan(&plan, &context.system, &context.inventory, &context.search).is_ok());
+
+        let mut stale = context.inventory.clone();
+        stale[0].status = Some("Error".into());
+        assert!(validate_driver_plan(&plan, &context.system, &stale, &context.search).is_err());
+        let mut malformed = plan.clone();
+        malformed.items[0].manual_package.as_mut().unwrap().sha256 = "bad".into();
+        assert!(validate_driver_plan(&malformed, &context.system, &context.inventory, &context.search).is_err());
+    }
+
+    #[test]
+    fn mixed_wua_and_manual_packages_share_one_confirmation_restore_and_log() {
+        let (_, context) = two_target_plan();
+        let mut plan = build_driver_plan(
+            &context.system,
+            &context.inventory,
+            &context.search,
+            &[identity(1)],
+        )
+        .unwrap();
+        let manual = build_manual_driver_plan(
+            &context.system,
+            &context.inventory,
+            "PCI\\GPU\\B",
+            DriverPackageDescriptor {
+                path: "C:\\Drivers\\vendor.exe".into(),
+                expected_publisher: "NVIDIA Corporation".into(),
+                sha256: "b".repeat(64),
+                args: vec!["/s".into(), "/noreboot".into()],
+            },
+        )
+        .unwrap();
+        let mut manual_item = manual.items.into_iter().next().unwrap();
+        manual_item.order = 1;
+        plan.items.push(manual_item);
+        assert!(validate_driver_plan(&plan, &context.system, &context.inventory, &context.search).is_ok());
+        let backend = MockQueueBackend {
+            context: RefCell::new(context),
+            outcomes: RefCell::new(Vec::new()),
+            install_calls: RefCell::new(0),
+            restore_calls: RefCell::new(0),
+            source_error: false,
+            restore_error: false,
+        };
+        let storage = mock_queue_storage(None);
+        let (log, _) = apply_driver_plan(&backend, &storage, &plan, true).unwrap();
+        assert_eq!(*backend.restore_calls.borrow(), 1);
+        assert_eq!(*backend.install_calls.borrow(), 2);
+        assert_eq!(log.operations[1].source, DriverSource::Manual);
+        assert_eq!(log.operations[1].target_instance_ids, ["PCI\\GPU\\B"]);
+    }
+
     struct MockQueueBackend {
         context: RefCell<DriverExecutionContext>,
         outcomes: RefCell<Vec<Result<DriverInstallOutcome, String>>>,
@@ -1033,7 +1236,7 @@ mod tests {
             Ok(self.context.borrow().clone())
         }
 
-        fn verify_source(&self, _candidate: &DriverUpdate, _source: &DriverSource) -> Result<(), String> {
+        fn verify_source(&self, _item: &DriverPlanItem) -> Result<(), String> {
             if self.source_error { Err("untrusted source".into()) } else { Ok(()) }
         }
 
@@ -1043,11 +1246,7 @@ mod tests {
             Ok(RestorePointEvidence { sequence: 42, description: description.into() })
         }
 
-        fn install(
-            &self,
-            _candidate: &DriverUpdate,
-            _targets: &[HardwareDevice],
-        ) -> Result<DriverInstallOutcome, String> {
+        fn install(&self, _item: &DriverPlanItem) -> Result<DriverInstallOutcome, String> {
             *self.install_calls.borrow_mut() += 1;
             let mut outcomes = self.outcomes.borrow_mut();
             if outcomes.is_empty() {

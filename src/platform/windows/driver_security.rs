@@ -112,6 +112,14 @@ pub fn verify_package_unchanged(
 pub struct WindowsDriverSecurity;
 
 impl WindowsDriverSecurity {
+    pub fn verify_signed_package_live(
+        &self,
+        path: &str,
+        expected_publisher: &str,
+    ) -> Result<VerifiedPackage, String> {
+        self.verify_signed_package(&PowerShellRunner, path, expected_publisher)
+    }
+
     pub fn create_restore_point(&self, description: &str) -> Result<RestorePointEvidence, String> {
         self.create_restore_point_with(&PowerShellRunner, description)
     }
