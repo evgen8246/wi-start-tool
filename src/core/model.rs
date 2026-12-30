@@ -4,6 +4,7 @@ pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 pub const SCAN_SCHEMA_VERSION: u32 = 1;
 pub const PLAN_SCHEMA_VERSION: u32 = 1;
 pub const RUN_LOG_SCHEMA_VERSION: u32 = 1;
+pub const HARDWARE_SCHEMA_VERSION: u32 = 1;
 
 /// Action category aligned with docs/v1-contract.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,4 +208,74 @@ pub struct RunLog {
     pub started_at_unix: u64,
     pub finished_at_unix: Option<u64>,
     pub operations: Vec<OperationResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuInfo {
+    pub name: String,
+    pub manufacturer: String,
+    pub cores: u32,
+    pub threads: u32,
+    pub max_clock_mhz: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardInfo {
+    pub manufacturer: String,
+    pub product: String,
+    pub version: String,
+    pub bios_vendor: String,
+    pub bios_version: String,
+    pub bios_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamStick {
+    pub manufacturer: String,
+    pub part_number: String,
+    pub capacity_bytes: u64,
+    pub speed_mhz: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskInfo {
+    pub model: String,
+    pub bus_type: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    pub firmware: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemDevice {
+    pub name: String,
+    pub class: String,
+    pub manufacturer: String,
+    pub status: String,
+    pub problem_code: u32,
+    pub instance_id: String,
+    pub hardware_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverEntry {
+    pub device_class: String,
+    pub device_name: String,
+    pub manufacturer: String,
+    pub provider: String,
+    pub version: String,
+    pub date: String,
+    pub hardware_id: String,
+    pub is_generic_microsoft: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareReport {
+    pub schema_version: u32,
+    pub board: BoardInfo,
+    pub cpus: Vec<CpuInfo>,
+    pub ram: Vec<RamStick>,
+    pub disks: Vec<DiskInfo>,
+    pub problem_devices: Vec<ProblemDevice>,
+    pub key_drivers: Vec<DriverEntry>,
 }

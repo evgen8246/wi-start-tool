@@ -1006,3 +1006,76 @@ pub fn format_log_human(log: &RunLog) -> String {
     }
     out
 }
+
+/// Shared human-readable hardware and driver readiness report for CLI and GUI.
+pub fn format_hardware_human(report: &crate::core::model::HardwareReport) -> String {
+    let b = &report.board;
+    let total_ram_gb: f64 = report
+        .ram
+        .iter()
+        .map(|r| r.capacity_bytes as f64)
+        .sum::<f64>()
+        / (1024.0 * 1024.0 * 1024.0);
+    let mut out = format!(
+        "Hardware & Driver Readiness (schema {}):\nBoard: {} {} ({})\nBIOS: {} {} ({})\nRAM: {:.1} GB ({} stick(s))",
+        report.schema_version,
+        b.manufacturer,
+        b.product,
+        b.version,
+        b.bios_vendor,
+        b.bios_version,
+        b.bios_date,
+        total_ram_gb,
+        report.ram.len()
+    );
+    for cpu in &report.cpus {
+        out.push_str(&format!(
+            "\nCPU: {} ({}C/{}T, {} MHz)",
+            cpu.name, cpu.cores, cpu.threads, cpu.max_clock_mhz
+        ));
+    }
+    for disk in &report.disks {
+        let gb = disk.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        out.push_str(&format!(
+            "\nDisk: {} [{}/{}] {:.1} GB fw={}",
+            disk.model, disk.bus_type, disk.media_type, gb, disk.firmware
+        ));
+    }
+    out.push_str(&format!(
+        "\nProblem / missing-driver devices: {}",
+        report.problem_devices.len()
+    ));
+    for dev in &report.problem_devices {
+        out.push_str(&format!(
+            "\n- [{}] {} (code={}) hwid={}",
+            dev.class,
+            dev.name,
+            dev.problem_code,
+            dev.hardware_ids.first().map(String::as_str).unwrap_or("-")
+        ));
+    }
+    let ms_count = report
+        .key_drivers
+        .iter()
+        .filter(|d| d.is_generic_microsoft)
+        .count();
+    out.push_str(&format!(
+        "\nKey signed drivers: {} (generic Microsoft: {})",
+        report.key_drivers.len(),
+        ms_count
+    ));
+    for drv in &report.key_drivers {
+        let tag = if drv.is_generic_microsoft { " [MS]" } else { "" };
+        out.push_str(&format!(
+            "\n- [{}] {}{} | {} | v{} ({}) | {}",
+            drv.device_class,
+            drv.device_name,
+            tag,
+            drv.provider,
+            drv.version,
+            drv.date,
+            drv.hardware_id
+        ));
+    }
+    out
+}

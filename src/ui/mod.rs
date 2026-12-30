@@ -6,8 +6,9 @@ use crate::core::{
     apply_installer_plan, apply_plan, build_installer_plan, build_plan,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
     irreversible_items, rollback_log, run_scan, Action, ActionCategory, Catalog, Confirmations,
-    InstallerRequest, Plan, RunLog, RunStorage, ScanResult,
+    HardwareReport, InstallerRequest, Plan, RunLog, RunStorage, ScanResult,
 };
+use crate::platform::windows::hardware::probe_hardware;
 use crate::platform::windows::installer::{
     detect_exe_framework, interpret_exit_code, request_system_reboot, resolve_silent_args,
     WindowsInstallerBackend,
@@ -55,6 +56,7 @@ enum Tab {
     Privacy,
     Cleanup,
     Apps,
+    Hardware,
     Installers,
     Log,
 }
@@ -157,6 +159,9 @@ struct AppState {
     installer_confirmed: bool,
     reboot_recommended: bool,
     reboot_confirmed: bool,
+    hardware: Option<HardwareReport>,
+    hardware_json: Option<String>,
+    hardware_error: Option<String>,
     status: String,
 }
 
@@ -188,6 +193,9 @@ impl AppState {
             installer_confirmed: false,
             reboot_recommended: false,
             reboot_confirmed: false,
+            hardware: None,
+            hardware_json: None,
+            hardware_error: None,
             status: String::new(),
         };
         app.refresh();
@@ -365,6 +373,21 @@ impl AppState {
             }
             Err(err) => {
                 self.status = format!("Ошибка установки: {err}");
+            }
+        }
+    }
+
+    fn check_hardware(&mut self) {
+        match probe_hardware() {
+            Ok(report) => {
+                self.hardware_json = serde_json::to_string_pretty(&report).ok();
+                self.hardware = Some(report);
+                self.hardware_error = None;
+                self.status = "Проверка комплектующих и драйверов выполнена (только чтение).".to_string();
+            }
+            Err(err) => {
+                self.hardware_error = Some(err.clone());
+                self.status = format!("Ошибка проверки железа: {err}");
             }
         }
     }
@@ -617,6 +640,9 @@ impl AppState {
             {
                 self.tab = Tab::Apps;
             }
+            if chip_button(ui, p, "Железо", self.tab == Tab::Hardware).clicked() {
+                self.tab = Tab::Hardware;
+            }
             if chip_button(
                 ui,
                 p,
@@ -700,7 +726,7 @@ impl AppState {
                 Tab::Privacy => a.category == ActionCategory::Privacy,
                 Tab::Cleanup => a.category == ActionCategory::Cleanup,
                 Tab::Apps => a.category == ActionCategory::AppRemoval,
-                Tab::Installers | Tab::Log => false,
+                Tab::Installers | Tab::Hardware | Tab::Log => false,
             })
             .filter(|a| {
                 query.is_empty()
@@ -1058,6 +1084,240 @@ impl AppState {
         }
     }
 
+    fn render_hardware_tab(&mut self, ui: &mut egui::Ui, p: Palette) {
+        card_frame(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Комплектующие и готовность драйверов")
+                            .strong()
+                            .size(16.0)
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Определяет плату, BIOS, CPU, ОЗУ, диски, проблемные PnP-устройства и Hardware ID для онлайн-поиска драйверов (только чтение).",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "Проверить железо", p.cta_bg, p.cta_fg, true).clicked() {
+                        self.check_hardware();
+                    }
+                    if let Some(json) = self.hardware_json.clone() {
+                        if chip_button(ui, p, "Копировать JSON", false).clicked() {
+                            ui.ctx().copy_text(json);
+                            self.status = "Отчёт о железе (JSON) скопирован в буфер.".to_string();
+                        }
+                    }
+                });
+            });
+        });
+
+        if let Some(err) = &self.hardware_error {
+            ui.add_space(8.0);
+            pastel_card(p.warn_bg).show(ui, |ui| {
+                ui.label(RichText::new(format!("Ошибка: {err}")).color(p.warn_fg));
+            });
+        }
+
+        let Some(report) = &self.hardware else {
+            ui.add_space(8.0);
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    RichText::new("Нажмите «Проверить железо», чтобы просканировать комплектующие и драйверы (обычно 2–3 секунды).")
+                        .color(p.text_muted),
+                );
+            });
+            return;
+        };
+
+        let ms_count = report
+            .key_drivers
+            .iter()
+            .filter(|d| d.is_generic_microsoft)
+            .count();
+        let total_ram_gb: f64 = report
+            .ram
+            .iter()
+            .map(|r| r.capacity_bytes as f64)
+            .sum::<f64>()
+            / (1024.0 * 1024.0 * 1024.0);
+        let ink = Color32::from_rgb(31, 22, 56);
+        ui.add_space(8.0);
+        ui.columns(3, |cols| {
+            pastel_card(if report.problem_devices.is_empty() {
+                p.accent_apps
+            } else {
+                p.accent_cleanup
+            })
+            .show(&mut cols[0], |ui| {
+                ui.label(RichText::new("Без драйвера / ошибки").size(12.0).color(ink.gamma_multiply(0.75)));
+                ui.label(
+                    RichText::new(format!("{}", report.problem_devices.len()))
+                        .strong()
+                        .size(22.0)
+                        .color(ink),
+                );
+                ui.label(RichText::new("проблемных PnP-устройств").size(11.0).color(ink.gamma_multiply(0.65)));
+            });
+            pastel_card(p.accent_privacy).show(&mut cols[1], |ui| {
+                ui.label(RichText::new("Драйверы Microsoft").size(12.0).color(ink.gamma_multiply(0.75)));
+                ui.label(RichText::new(format!("{ms_count} / {}", report.key_drivers.len())).strong().size(22.0).color(ink));
+                ui.label(RichText::new("кандидаты на драйвер вендора").size(11.0).color(ink.gamma_multiply(0.65)));
+            });
+            pastel_card(p.accent_cleanup).show(&mut cols[2], |ui| {
+                ui.label(RichText::new("ОЗУ и накопители").size(12.0).color(ink.gamma_multiply(0.75)));
+                ui.label(RichText::new(format!("{total_ram_gb:.0} ГБ · {} диск.", report.disks.len())).strong().size(22.0).color(ink));
+                ui.label(RichText::new(format!("модулей ОЗУ: {}", report.ram.len())).size(11.0).color(ink.gamma_multiply(0.65)));
+            });
+        });
+
+        ui.add_space(8.0);
+        card_frame(p).show(ui, |ui| {
+            let b = &report.board;
+            ui.label(RichText::new("Плата, BIOS и CPU").strong().color(p.text));
+            ui.add_space(3.0);
+            ui.label(RichText::new(format!("Плата: {} {} ({})", b.manufacturer, b.product, b.version)).size(12.0).color(p.text));
+            ui.label(RichText::new(format!("BIOS: {} {} ({})", b.bios_vendor, b.bios_version, b.bios_date)).size(12.0).color(p.text_muted));
+            for cpu in &report.cpus {
+                ui.label(
+                    RichText::new(format!(
+                        "CPU: {} ({}C/{}T, {} МГц)",
+                        cpu.name, cpu.cores, cpu.threads, cpu.max_clock_mhz
+                    ))
+                    .size(12.0)
+                    .color(p.text),
+                );
+            }
+            ui.add_space(4.0);
+            for stick in &report.ram {
+                let gb = stick.capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                ui.label(
+                    RichText::new(format!(
+                        "ОЗУ: {gb:.0} ГБ · {} МГц · {} {}",
+                        stick.speed_mhz, stick.manufacturer, stick.part_number
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+            }
+            for disk in &report.disks {
+                let gb = disk.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Диск: {} [{}/{}] {gb:.1} ГБ · fw {}",
+                        disk.model, disk.bus_type, disk.media_type, disk.firmware
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+            }
+        });
+
+        if !report.problem_devices.is_empty() {
+            ui.add_space(8.0);
+            pastel_card(p.warn_bg).show(ui, |ui| {
+                ui.label(
+                    RichText::new("Устройства без драйвера или с ошибкой:")
+                        .strong()
+                        .color(p.warn_fg),
+                );
+                for dev in &report.problem_devices {
+                    ui.label(
+                        RichText::new(format!(
+                            "• [{}] {} — код {} ({})",
+                            dev.class, dev.name, dev.problem_code, dev.status
+                        ))
+                        .size(12.0)
+                        .color(p.warn_fg),
+                    );
+                    if let Some(hwid) = dev.hardware_ids.first() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("   HWID: {hwid}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.warn_fg),
+                            )
+                            .selectable(true),
+                        );
+                    }
+                }
+            });
+        }
+
+        let query = self.search.trim().to_ascii_lowercase();
+        let drivers: Vec<_> = report
+            .key_drivers
+            .iter()
+            .filter(|d| {
+                query.is_empty()
+                    || d.device_name.to_ascii_lowercase().contains(&query)
+                    || d.device_class.to_ascii_lowercase().contains(&query)
+                    || d.provider.to_ascii_lowercase().contains(&query)
+                    || d.hardware_id.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        ui.add_space(8.0);
+        card_frame(p).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("Ключевые драйверы ({})", drivers.len()))
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            for drv in drivers {
+                ui.horizontal_wrapped(|ui| {
+                    let (bg, fg) = if drv.is_generic_microsoft {
+                        (p.warn_bg, p.warn_fg)
+                    } else {
+                        (p.ok_bg, p.ok_fg)
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if drv.is_generic_microsoft {
+                                    format!("{} · MS", drv.device_class)
+                                } else {
+                                    drv.device_class.clone()
+                                })
+                                .size(10.5)
+                                .color(fg),
+                            );
+                        });
+                    ui.label(RichText::new(&drv.device_name).strong().size(12.0).color(p.text));
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "   {} · v{} · {}",
+                        drv.provider, drv.version, drv.date
+                    ))
+                    .size(11.0)
+                    .color(p.text_muted),
+                );
+                if !drv.hardware_id.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("   {}", drv.hardware_id))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.text_muted),
+                        )
+                        .selectable(true),
+                    );
+                }
+                ui.add_space(4.0);
+            }
+        });
+    }
+
     fn render_log_tab(&self, ui: &mut egui::Ui, p: Palette) {
         if !self.log_text.is_empty() {
             card_frame(p).show(ui, |ui| {
@@ -1268,6 +1528,7 @@ impl eframe::App for AppState {
                                         ui.add_space(10.0);
                                     }
                                     match self.tab {
+                                        Tab::Hardware => self.render_hardware_tab(ui, p),
                                         Tab::Installers => self.render_installers_tab(ui, p),
                                         Tab::Log => self.render_log_tab(ui, p),
                                         Tab::All | Tab::Privacy | Tab::Cleanup | Tab::Apps => {

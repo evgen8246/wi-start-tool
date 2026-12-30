@@ -6,11 +6,13 @@ use wi_start_tool::cli::{
     parse_args, run_with_deps, Command, InstallArg, EXIT_NON_INTERACTIVE, EXIT_OK, EXIT_USAGE,
 };
 use wi_start_tool::core::{
-    apply_installer_plan, apply_plan, build_installer_plan, build_plan, format_scan_human,
-    rollback_log, run_scan, Action, ActionCategory, ActionScope, Catalog, Confirmations,
-    InstallerBackend, InstallerRequest, OperationStatus, Plan, RegSnapshot, Reversibility, RunLog,
-    RunStorage, StateBackend, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
+    apply_installer_plan, apply_plan, build_installer_plan, build_plan, format_hardware_human,
+    format_scan_human, rollback_log, run_scan, Action, ActionCategory, ActionScope, Catalog,
+    Confirmations, InstallerBackend, InstallerRequest, OperationStatus, Plan, RegSnapshot,
+    Reversibility, RunLog, RunStorage, StateBackend, SystemInfo, SystemProbe,
+    CATALOG_SCHEMA_VERSION,
 };
+use wi_start_tool::platform::windows::hardware::{is_generic_microsoft_driver, parse_hardware_json};
 use wi_start_tool::platform::windows::appx::{
     dependency_note, evaluate_batch, evaluate_matches, parse_appx_json, ps_single_quote,
     AppxInspectResult, AppxPackageInfo,
@@ -936,4 +938,33 @@ fn appx_batch_evaluation_and_policy_value_conflicts_and_per_file_install_args() 
         Some("plan-privacy-1".into())
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardware_json_parsing_formatting_and_cli_parse() {
+    let raw = r#"{
+        "board": {"manufacturer":"Gigabyte","product":"B850M","version":"1.0","bios_vendor":"AMI","bios_version":"F12d","bios_date":"2026-09-23"},
+        "cpus": [{"name":"Ryzen 7 9700X","manufacturer":"AMD","cores":8,"threads":16,"max_clock_mhz":3800}],
+        "ram": [{"manufacturer":"G.Skill","part_number":"F5","capacity_bytes":17179869184,"speed_mhz":6000}],
+        "disks": [{"model":"XPG","bus_type":"NVMe","media_type":"SSD","size_bytes":1000204886016,"firmware":"1.0"}],
+        "problem_devices": [{"name":"Unknown PCI","class":"Unknown","manufacturer":"","status":"Error","problem_code":28,"instance_id":"PCI\\VEN_1234","hardware_ids":["PCI\\VEN_1234&DEV_5678"]}],
+        "key_drivers": [
+            {"device_class":"DISPLAY","device_name":"RTX 5070","manufacturer":"NVIDIA","provider":"NVIDIA","version":"32.0.16.2147","date":"2026-10-01","hardware_id":"PCI\\VEN_10DE"},
+            {"device_class":"MEDIA","device_name":"HD Audio","manufacturer":"Microsoft","provider":"Microsoft","version":"10.0.26100","date":"2026-08-01","hardware_id":"HDAUDIO\\FUNC_01"}
+        ]
+    }"#;
+    let report = parse_hardware_json(raw).unwrap();
+    assert_eq!(report.cpus.len(), 1);
+    assert_eq!(report.problem_devices.len(), 1);
+    assert_eq!(report.problem_devices[0].problem_code, 28);
+    assert!(is_generic_microsoft_driver("Microsoft"));
+    assert!(!is_generic_microsoft_driver("NVIDIA"));
+    let text = format_hardware_human(&report);
+    assert!(text.contains("B850M"));
+    assert!(text.contains("PCI\\VEN_1234&DEV_5678"));
+    assert!(text.contains("[MS]"));
+    assert_eq!(
+        parse_args(["hardware", "--json"].map(String::from)).unwrap(),
+        Command::Hardware { json: true }
+    );
 }

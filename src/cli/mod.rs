@@ -2,11 +2,12 @@ use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 use crate::core::{
-    apply_installer_plan, apply_plan, build_installer_plan, build_plan,
+    apply_installer_plan, apply_plan, build_installer_plan, build_plan, format_hardware_human,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
     irreversible_items, rollback_log, run_scan, Confirmations, InstallerRequest, RunStorage,
     StateBackend,
 };
+use crate::platform::windows::hardware::probe_hardware;
 use crate::platform::windows::installer::{
     interpret_exit_code, request_system_reboot, resolve_silent_args, WindowsInstallerBackend,
 };
@@ -29,6 +30,9 @@ pub struct InstallArg {
 pub enum Command {
     Help,
     Scan {
+        json: bool,
+    },
+    Hardware {
         json: bool,
     },
     Plan {
@@ -70,6 +74,16 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
                 }
             }
             Ok(Command::Scan { json })
+        }
+        "hardware" => {
+            let mut json = false;
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag '{other}'")),
+                }
+            }
+            Ok(Command::Hardware { json })
         }
         "plan" => {
             let mut select = Vec::new();
@@ -245,6 +259,27 @@ pub fn run_with_deps<I: IntoIterator<Item = String>>(
                         );
                     }
                 }
+            }
+            EXIT_OK
+        }
+        Command::Hardware { json } => {
+            let report = match probe_hardware() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_ERROR;
+                }
+            };
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(out) => println!("{out}"),
+                    Err(e) => {
+                        eprintln!("error: failed to serialize hardware report: {e}");
+                        return EXIT_ERROR;
+                    }
+                }
+            } else {
+                println!("{}", format_hardware_human(&report));
             }
             EXIT_OK
         }
@@ -475,6 +510,7 @@ fn print_help() {
 
 USAGE:
   wi-start-tool scan [--json]                                Read-only system & catalog scan
+  wi-start-tool hardware [--json]                            Read-only hardware & driver readiness check
   wi-start-tool plan --select <id1,id2> [--out <p>] [--json] Build execution plan
   wi-start-tool apply --plan <path>                          Apply confirmed plan (interactive only)
   wi-start-tool rollback --log <path> [--overwrite-conflicts] Rollback settings (interactive only)
