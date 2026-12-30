@@ -10,7 +10,8 @@ use crate::core::{
     build_driver_plan, irreversible_items, reboot_behavior_label, rollback_log, run_scan,
     update_contains_firmware,
     Action, ActionCategory, Catalog, Confirmations, DriverLog, DriverPlan, DriverQueueStorage, DriverUpdate,
-    HardwareReport, InstallerRequest, Plan, RunLog, RunStorage, ScanResult, SystemProbe,
+    detect_driver_vendor, official_support_page, DriverVendor, HardwareReport, InstallerRequest,
+    Plan, RunLog, RunStorage, ScanResult, SystemProbe,
     UpdateIdentity, WuaSearchResult,
 };
 use crate::platform::windows::hardware::probe_hardware;
@@ -1826,8 +1827,39 @@ impl AppState {
         for update in &result.updates {
             collect_visible_candidates(update, &query, &mut seen, &mut candidates);
         }
+        let mut vendors = HashSet::new();
+        if let Some(hardware) = &self.hardware {
+            for device in &hardware.devices {
+                if let Some(vendor) = detect_driver_vendor(&device.manufacturer) {
+                    vendors.insert(vendor);
+                }
+            }
+        }
+        for update in &result.updates {
+            for candidate in &update.devices {
+                if let Some(vendor) = detect_driver_vendor(&candidate.provider) {
+                    vendors.insert(vendor);
+                }
+            }
+        }
         ui.add_space(8.0);
         card_frame(p).show(ui, |ui| {
+            if !vendors.is_empty() {
+                ui.label(RichText::new("Официальные страницы производителей").strong().color(p.text));
+                ui.label(RichText::new("Для текущей модели нет локально подтверждённой прямой ссылки; используйте поиск производителя. При блокировке или CAPTCHA обход не выполняется.").size(11.0).color(p.text_muted));
+                for vendor in [DriverVendor::Amd, DriverVendor::Nvidia, DriverVendor::Intel, DriverVendor::Realtek] {
+                    if vendors.contains(&vendor) {
+                        let page = official_support_page(vendor);
+                        ui.horizontal(|ui| {
+                            ui.hyperlink_to(format!("{} support", page.display_name), page.url);
+                            if ui.small_button("Скопировать ссылку").clicked() {
+                                ui.ctx().copy_text(page.url.to_string());
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+            }
             ui.label(
                 RichText::new(format!("Кандидаты Windows Update ({})", candidates.len()))
                     .strong()
