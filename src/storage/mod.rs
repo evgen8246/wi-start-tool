@@ -119,6 +119,7 @@ impl Drop for LockGuard {
 
 /// File-backed storage rooted in the current user's local app data directory.
 /// shortcut: relies on Windows default %LOCALAPPDATA% ACLs (current user, SYSTEM, Admins); add explicit SDDL hardening if multi-user shared paths are introduced.
+#[derive(Clone)]
 pub struct FileStorage {
     root: PathBuf,
 }

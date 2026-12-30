@@ -474,6 +474,7 @@ fn driver_plan_and_log_storage_are_versioned_and_separate_from_legacy_logs() {
         firmware_class: false,
         downloaded: false,
         eula_accepted: false,
+        eula_text: None,
         max_download_bytes: Some(1024),
         reboot_behavior: Some("1".into()),
     };

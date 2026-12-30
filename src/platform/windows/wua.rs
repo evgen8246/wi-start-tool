@@ -1,7 +1,9 @@
 use serde::Deserialize;
 
 use crate::core::{
-    validate_wua_search, DriverDevice, DriverUpdate, UpdateIdentity, WuaSearchResult,
+    validate_wua_search, DriverDevice, DriverExecutionContext, DriverInstallOutcome,
+    DriverQueueBackend, DriverSource, DriverUpdate, HardwareDevice, InstalledDriver,
+    RestorePointEvidence, UpdateIdentity, WuaSearchResult,
 };
 
 #[derive(Default, Deserialize)]
@@ -63,6 +65,8 @@ struct RawUpdate {
     #[serde(default)]
     eula_accepted: bool,
     #[serde(default)]
+    eula_text: Option<String>,
+    #[serde(default)]
     max_download_bytes: Option<u64>,
     #[serde(default)]
     reboot_behavior: Option<String>,
@@ -111,6 +115,7 @@ fn convert_update(update: RawUpdate) -> DriverUpdate {
         firmware_class: update.firmware_class,
         downloaded: update.downloaded,
         eula_accepted: update.eula_accepted,
+        eula_text: update.eula_text,
         max_download_bytes: update.max_download_bytes,
         reboot_behavior: update.reboot_behavior,
     }
@@ -118,6 +123,46 @@ fn convert_update(update: RawUpdate) -> DriverUpdate {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsUpdateBackend;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowsDriverQueueBackend;
+
+impl DriverQueueBackend for WindowsDriverQueueBackend {
+    fn current_context(&self) -> Result<DriverExecutionContext, String> {
+        use crate::core::SystemProbe;
+        let system = super::WindowsProbe.detect_system()?;
+        let inventory = super::hardware::probe_hardware()?.devices;
+        let search = WindowsUpdateBackend.search_driver_updates()?;
+        Ok(DriverExecutionContext {
+            system,
+            inventory,
+            search,
+        })
+    }
+
+    fn verify_source(
+        &self,
+        _candidate: &DriverUpdate,
+        source: &DriverSource,
+    ) -> Result<(), String> {
+        match source {
+            DriverSource::WindowsUpdate => Ok(()),
+            _ => Err("this execution adapter accepts only Windows Update candidates".into()),
+        }
+    }
+
+    fn create_restore_point(&self, description: &str) -> Result<RestorePointEvidence, String> {
+        super::driver_security::WindowsDriverSecurity.create_restore_point(description)
+    }
+
+    fn install(
+        &self,
+        candidate: &DriverUpdate,
+        targets: &[HardwareDevice],
+    ) -> Result<DriverInstallOutcome, String> {
+        WindowsUpdateBackend.install_driver_update(candidate, targets)
+    }
+}
 
 pub trait WuaCommandRunner {
     fn run(&self, script: &str) -> Result<String, String>;
@@ -151,6 +196,161 @@ impl WindowsUpdateBackend {
         let stdout = runner.run(WUA_SEARCH_SCRIPT)?;
         parse_wua_search_json(&stdout)
     }
+
+    pub fn install_driver_update(
+        &self,
+        candidate: &DriverUpdate,
+        targets: &[HardwareDevice],
+    ) -> Result<DriverInstallOutcome, String> {
+        self.install_driver_update_with(&PowerShellRunner, candidate, targets)
+    }
+
+    pub fn install_driver_update_with(
+        &self,
+        runner: &dyn WuaCommandRunner,
+        candidate: &DriverUpdate,
+        targets: &[HardwareDevice],
+    ) -> Result<DriverInstallOutcome, String> {
+        if !is_update_id(&candidate.identity.update_id) || candidate.identity.revision == 0 {
+            return Err("invalid Windows Update identity".into());
+        }
+        if targets.is_empty() || update_contains_firmware(candidate) {
+            return Err("empty target list or firmware update is not installable".into());
+        }
+        let target_json = serde_json::to_string(
+            &targets
+                .iter()
+                .map(|target| target.instance_id.clone())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| format!("failed to encode target devices: {error}"))?;
+        let target_json = target_json.replace('\'', "''");
+        let expected_eula = candidate
+            .eula_text
+            .as_deref()
+            .unwrap_or("")
+            .replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $wantedId='{}'; $wantedRevision={}; $targets=@('{}' | ConvertFrom-Json); $expectedEula='{}'; \
+             function Has-Firmware($u) {{ foreach ($e in $u.WindowsDriverUpdateEntries) {{ if ([string]$e.DriverClass -eq 'Firmware' -or [string]$e.DriverHardwareID -like 'UEFI\\RES_*') {{ return $true }} }}; foreach ($c in $u.BundledUpdates) {{ if (Has-Firmware $c) {{ return $true }} }}; return $false }}; \
+             function Get-Manifest($u) {{ if ($u.BundledUpdates.Count -gt 0) {{ foreach ($c in $u.BundledUpdates) {{ Get-Manifest $c }}; return }}; if (-not $u.IsDownloaded) {{ throw 'A leaf update is missing from the WUA cache.' }}; $copies=@(); foreach ($n in 1..2) {{ $dir=Join-Path ([IO.Path]::GetTempPath()) ('wi-wua-' + [guid]::NewGuid()); $null=New-Item -ItemType Directory -Path $dir; try {{ $null=$u.CopyFromCache($dir,$false); $files=@(Get-ChildItem -LiteralPath $dir -Recurse -Force -File | Sort-Object FullName); if ($files.Count -eq 0) {{ throw 'CopyFromCache returned no files.' }}; $manifest=@(foreach ($f in $files) {{ $sig=Get-AuthenticodeSignature -LiteralPath $f.FullName; if ([string]$sig.Status -ne 'Valid') {{ throw ('Invalid package signature: ' + $f.Name) }}; [ordered]@{{ id=[string]$u.Identity.UpdateID; revision=[int]$u.Identity.RevisionNumber; path=$f.FullName.Substring($dir.Length+1); bytes=[long]$f.Length; sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash }} }}); $copies += ,$manifest }} finally {{ Remove-Item -LiteralPath $dir -Recurse -Force }} }}; $left=ConvertTo-Json -InputObject @($copies[0]) -Depth 8 -Compress; $right=ConvertTo-Json -InputObject @($copies[1]) -Depth 8 -Compress; if ($left -cne $right) {{ throw 'Repeated WUA cache exports differ.' }}; $copies[0] }}; \
+             $session=New-Object -ComObject Microsoft.Update.Session; $searcher=$session.CreateUpdateSearcher(); $searcher.ServerSelection=2; $searcher.Online=$true; $found=$searcher.Search(\"IsInstalled=0 and Type='Driver'\"); $matches=@(foreach ($u in $found.Updates) {{ if ([string]$u.Identity.UpdateID -ieq $wantedId -and [int]$u.Identity.RevisionNumber -eq $wantedRevision) {{ $u }} }}); if ($matches.Count -ne 1) {{ throw 'The confirmed update revision is no longer uniquely applicable.' }}; $update=$matches[0]; if (Has-Firmware $update) {{ throw 'Firmware updates are blocked.' }}; if (-not $update.EulaAccepted) {{ if ([string]::IsNullOrWhiteSpace($expectedEula) -or [string]$update.EulaText -cne $expectedEula) {{ throw 'The confirmed update licence changed or is unavailable.' }}; $update.AcceptEula() }}; if (-not $update.IsDownloaded) {{ $downloadSet=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$downloadSet.Add($update); $downloader=$session.CreateUpdateDownloader(); $downloader.Updates=$downloadSet; $downloadResult=$downloader.Download(); if ([int]$downloadResult.ResultCode -ne 2) {{ throw ('WUA download failed with result ' + [int]$downloadResult.ResultCode) }} }}; $hashes=@(Get-Manifest $update | ForEach-Object {{ $_.sha256 }}); $set=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$set.Add($update); $installer=$session.CreateUpdateInstaller(); $installer.Updates=$set; $result=$installer.Install(); $item=$result.GetUpdateResult(0); $hresult=[BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$item.HResult),0); $after=@(foreach ($id in $targets) {{ $d=Get-CimInstance Win32_PnPSignedDriver | Where-Object {{ [string]$_.DeviceID -ieq [string]$id }} | Select-Object -First 1; if ($d) {{ [ordered]@{{ instance_id=[string]$d.DeviceID; provider=[string]$d.DriverProviderName; version=[string]$d.DriverVersion; date=if ($d.DriverDate) {{ ([datetime]$d.DriverDate).ToString('yyyy-MM-dd') }} else {{ '' }}; inf_name=[string]$d.InfName; manufacturer=[string]$d.Manufacturer }} }} }}); [ordered]@{{ result_code=[int]$result.ResultCode; hresult=$hresult; reboot_required=[bool]$result.RebootRequired; file_sha256=$hashes; after=$after }} | ConvertTo-Json -Depth 12 -Compress",
+            candidate.identity.update_id, candidate.identity.revision, target_json, expected_eula
+        );
+        let raw = runner.run(&script)?;
+        parse_wua_install_json(&raw, targets)
+    }
+}
+
+fn is_update_id(value: &str) -> bool {
+    let parts: Vec<_> = value.split('-').collect();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12]
+            .into_iter()
+            .zip(parts)
+            .all(|(size, part)| part.len() == size && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn update_contains_firmware(update: &DriverUpdate) -> bool {
+    update.firmware_class
+        || update.devices.iter().any(|device| {
+            device.class.eq_ignore_ascii_case("firmware")
+                || device
+                    .hardware_ids
+                    .iter()
+                    .any(|id| id.starts_with("UEFI\\RES_") || id.starts_with("ACPI\\MSFT0200"))
+        })
+        || update.components.iter().any(update_contains_firmware)
+}
+
+#[derive(Deserialize)]
+struct RawWuaInstall {
+    #[serde(default)]
+    result_code: i32,
+    #[serde(default)]
+    hresult: Option<i32>,
+    #[serde(default)]
+    reboot_required: bool,
+    #[serde(default)]
+    file_sha256: Vec<String>,
+    #[serde(default)]
+    after: Vec<RawInstalledDriver>,
+}
+
+#[derive(Deserialize)]
+struct RawInstalledDriver {
+    instance_id: String,
+    provider: String,
+    version: String,
+    date: String,
+    inf_name: String,
+    manufacturer: String,
+}
+
+pub fn parse_wua_install_json(
+    raw: &str,
+    targets: &[HardwareDevice],
+) -> Result<DriverInstallOutcome, String> {
+    let result: RawWuaInstall = serde_json::from_str(raw.trim())
+        .map_err(|error| format!("invalid WUA install response: {error}"))?;
+    if result.file_sha256.is_empty()
+        || result
+            .file_sha256
+            .iter()
+            .any(|hash| hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("WUA returned no verified package hashes".into());
+    }
+    let mut after = Vec::new();
+    for installed in result.after {
+        let Some(mut target) = targets
+            .iter()
+            .find(|target| {
+                target
+                    .instance_id
+                    .eq_ignore_ascii_case(&installed.instance_id)
+            })
+            .cloned()
+        else {
+            return Err("WUA returned an unrequested target device".into());
+        };
+        target.status = Some("OK".into());
+        target.problem_code = Some(0);
+        target.installed_driver = Some(InstalledDriver {
+            provider: installed.provider,
+            version: installed.version,
+            date: installed.date,
+            inf_name: installed.inf_name,
+            manufacturer: installed.manufacturer,
+        });
+        after.push(target);
+    }
+    let all_targets_verified = targets.iter().all(|target| {
+        after.iter().any(|installed| {
+            installed
+                .instance_id
+                .eq_ignore_ascii_case(&target.instance_id)
+        })
+    });
+    let succeeded = result.result_code == 2 && all_targets_verified;
+    Ok(DriverInstallOutcome {
+        succeeded,
+        file_sha256: result
+            .file_sha256
+            .into_iter()
+            .map(|hash| hash.to_ascii_uppercase())
+            .collect(),
+        hresult: result.hresult,
+        reboot_required: result.reboot_required,
+        reason: (!succeeded).then(|| {
+            if result.result_code != 2 {
+                format!("WUA install returned result code {}", result.result_code)
+            } else {
+                "the post-install PnP state could not be verified for every target".into()
+            }
+        }),
+        after,
+    })
 }
 
 const WUA_SEARCH_SCRIPT: &str = r#"
@@ -199,6 +399,7 @@ function Convert-Update($update) {
     firmware_class = $firmware
     downloaded = [bool]$update.IsDownloaded
     eula_accepted = [bool]$update.EulaAccepted
+    eula_text = AsString $update.EulaText
     max_download_bytes = [uint64]$update.MaxDownloadSize
     reboot_behavior = $reboot
   }
@@ -280,5 +481,81 @@ mod tests {
         assert!(script.contains("IsInstalled=0 and Type='Driver'"));
         assert!(!script.contains(".Download("));
         assert!(!script.contains(".Install("));
+    }
+
+    fn target() -> HardwareDevice {
+        HardwareDevice {
+            instance_id: "PCI\\GPU\\A".into(),
+            name: "Adapter".into(),
+            class: "Display".into(),
+            manufacturer: "Vendor".into(),
+            hardware_ids: vec!["PCI\\VEN_1234".into()],
+            compatible_ids: Vec::new(),
+            status: Some("Error".into()),
+            problem_code: Some(28),
+            installed_driver: None,
+        }
+    }
+
+    #[test]
+    fn parses_wua_install_hashes_hresult_reboot_and_post_install_state() {
+        let target = target();
+        let raw = format!(
+            r#"{{"result_code":2,"hresult":0,"reboot_required":true,"file_sha256":["{}"],"after":[{{"instance_id":"PCI\\GPU\\A","provider":"Vendor","version":"2.4","date":"2026-03-01","inf_name":"oem42.inf","manufacturer":"Vendor"}}]}}"#,
+            "a".repeat(64)
+        );
+        let outcome = parse_wua_install_json(&raw, &[target.clone()]).unwrap();
+        assert!(outcome.succeeded);
+        assert!(outcome.reboot_required);
+        assert_eq!(outcome.file_sha256, ["A".repeat(64)]);
+        assert_eq!(outcome.after[0].problem_code, Some(0));
+        assert_eq!(
+            outcome.after[0].installed_driver.as_ref().unwrap().version,
+            "2.4"
+        );
+        assert!(parse_wua_install_json(
+            r#"{"result_code":2,"file_sha256":[],"after":[]}"#,
+            &[target]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wua_install_is_bound_to_exact_revision_and_checks_package_before_install() {
+        let target = target();
+        let candidate = DriverUpdate {
+            identity: UpdateIdentity {
+                update_id: "11111111-2222-3333-4444-555555555555".into(),
+                revision: 4,
+            },
+            title: "Vendor display driver".into(),
+            devices: Vec::new(),
+            components: Vec::new(),
+            firmware_class: false,
+            downloaded: false,
+            eula_accepted: false,
+            eula_text: Some("terms 'accepted'".into()),
+            max_download_bytes: Some(512),
+            reboot_behavior: None,
+        };
+        let raw = format!(
+            r#"{{"result_code":2,"hresult":0,"reboot_required":false,"file_sha256":["{}"],"after":[{{"instance_id":"PCI\\GPU\\A","provider":"Vendor","version":"2.4","date":"2026-03-01","inf_name":"oem42.inf","manufacturer":"Vendor"}}]}}"#,
+            "a".repeat(64)
+        );
+        let runner = FixtureRunner {
+            result: Ok(raw),
+            script: std::sync::Mutex::new(String::new()),
+        };
+        WindowsUpdateBackend
+            .install_driver_update_with(&runner, &candidate, &[target])
+            .unwrap();
+        let script = runner.script.lock().unwrap();
+        assert!(script.contains(&candidate.identity.update_id));
+        assert!(script.contains("RevisionNumber"));
+        assert!(script.contains("CopyFromCache"));
+        assert!(script.contains("Get-AuthenticodeSignature"));
+        assert!(script.contains("CreateUpdateInstaller"));
+        assert!(script.contains("EulaAccepted"));
+        assert!(script.contains("terms ''accepted''"));
     }
 }

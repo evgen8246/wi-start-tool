@@ -37,6 +37,8 @@ pub struct DriverUpdate {
     pub firmware_class: bool,
     pub downloaded: bool,
     pub eula_accepted: bool,
+    #[serde(default)]
+    pub eula_text: Option<String>,
     pub max_download_bytes: Option<u64>,
     pub reboot_behavior: Option<String>,
 }
@@ -722,6 +724,7 @@ mod tests {
             firmware_class: false,
             downloaded: false,
             eula_accepted: false,
+            eula_text: None,
             max_download_bytes: Some(1024),
             reboot_behavior: Some("1".into()),
         }
@@ -780,12 +783,14 @@ mod tests {
                 firmware_class: false,
                 downloaded: false,
                 eula_accepted: false,
+                eula_text: None,
                 max_download_bytes: None,
                 reboot_behavior: None,
             }],
             firmware_class: false,
             downloaded: false,
             eula_accepted: false,
+            eula_text: None,
             max_download_bytes: None,
             reboot_behavior: None,
         };
@@ -963,6 +968,7 @@ mod tests {
             firmware_class: true,
             downloaded: false,
             eula_accepted: false,
+            eula_text: None,
             max_download_bytes: None,
             reboot_behavior: None,
         });

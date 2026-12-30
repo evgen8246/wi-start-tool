@@ -5,11 +5,11 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::core::{
-    apply_installer_plan, apply_plan, build_installer_plan, build_plan,
+    apply_driver_plan, apply_installer_plan, apply_plan, build_installer_plan, build_plan,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
     build_driver_plan, irreversible_items, reboot_behavior_label, rollback_log, run_scan,
     update_contains_firmware,
-    Action, ActionCategory, Catalog, Confirmations, DriverPlan, DriverQueueStorage, DriverUpdate,
+    Action, ActionCategory, Catalog, Confirmations, DriverLog, DriverPlan, DriverQueueStorage, DriverUpdate,
     HardwareReport, InstallerRequest, Plan, RunLog, RunStorage, ScanResult, SystemProbe,
     UpdateIdentity, WuaSearchResult,
 };
@@ -18,7 +18,7 @@ use crate::platform::windows::installer::{
     detect_exe_framework, interpret_exit_code, request_system_reboot, resolve_silent_args,
     WindowsInstallerBackend,
 };
-use crate::platform::windows::wua::WindowsUpdateBackend;
+use crate::platform::windows::wua::{WindowsDriverQueueBackend, WindowsUpdateBackend};
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
 
@@ -175,6 +175,8 @@ struct AppState {
     selected_driver_updates: Vec<(String, u32)>,
     driver_plan: Option<DriverPlan>,
     driver_plan_confirmed: bool,
+    driver_queue_receiver: Option<Receiver<Result<(DriverLog, bool), String>>>,
+    driver_queue_in_progress: bool,
     status: String,
 }
 
@@ -216,6 +218,8 @@ impl AppState {
             selected_driver_updates: Vec::new(),
             driver_plan: None,
             driver_plan_confirmed: false,
+            driver_queue_receiver: None,
+            driver_queue_in_progress: false,
             status: String::new(),
         };
         app.refresh();
@@ -513,6 +517,57 @@ impl AppState {
                 self.driver_plan_confirmed = false;
                 self.status = format!("План драйверов заблокирован: {error}");
             }
+        }
+    }
+
+    fn start_driver_queue(&mut self, ctx: &egui::Context) {
+        if self.driver_queue_in_progress || !self.driver_plan_confirmed {
+            return;
+        }
+        let (Some(plan), Some(storage)) = (self.driver_plan.clone(), self.storage.clone()) else {
+            self.status = "Подтверждённый план или хранилище недоступны.".to_string();
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = apply_driver_plan(&WindowsDriverQueueBackend, &storage, &plan, true);
+            let _ = sender.send(result);
+        });
+        self.driver_queue_receiver = Some(receiver);
+        self.driver_queue_in_progress = true;
+        self.status = "Установка драйверов выполняется последовательно. Перезагрузка автоматически не запускается.".to_string();
+        ctx.request_repaint();
+    }
+
+    fn poll_driver_queue(&mut self, ctx: &egui::Context) {
+        let response = self
+            .driver_queue_receiver
+            .as_ref()
+            .map(Receiver::try_recv);
+        match response {
+            Some(Ok(Ok((log, reboot_required)))) => {
+                self.log_text = serde_json::to_string_pretty(&log).unwrap_or_default();
+                self.driver_queue_receiver = None;
+                self.driver_queue_in_progress = false;
+                self.driver_plan_confirmed = false;
+                self.status = if reboot_required {
+                    "Очередь завершена. Один или несколько драйверов требуют перезагрузки.".into()
+                } else {
+                    "Очередь драйверов завершена.".into()
+                };
+            }
+            Some(Ok(Err(error))) => {
+                self.driver_queue_receiver = None;
+                self.driver_queue_in_progress = false;
+                self.status = format!("Очередь драйверов остановлена: {error}");
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.driver_queue_receiver = None;
+                self.driver_queue_in_progress = false;
+                self.status = "Очередь драйверов завершилась без результата.".into();
+            }
+            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(100)),
+            None => {}
         }
     }
 
@@ -1827,6 +1882,17 @@ impl AppState {
                                     .color(p.warn_fg),
                             );
                         }
+                        if !update.eula_accepted {
+                            if let Some(text) = update.eula_text.as_deref().filter(|text| !text.trim().is_empty()) {
+                                ui.collapsing("Лицензионное соглашение Windows Update", |ui| {
+                                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                                        ui.label(RichText::new(text).size(10.5).color(p.text_muted));
+                                    });
+                                });
+                            } else {
+                                ui.label(RichText::new("Лицензия недоступна; установка будет заблокирована.").size(11.0).color(p.warn_fg));
+                            }
+                        }
                         if update.devices.is_empty() {
                             ui.label(
                                 RichText::new("Целевое устройство не определено. Требуется ручная проверка.")
@@ -1947,8 +2013,17 @@ impl AppState {
                 }
                 ui.checkbox(
                     &mut self.driver_plan_confirmed,
-                    "Подтверждаю состав и порядок плана драйверов",
+                    "Подтверждаю состав, порядок и показанные лицензии",
                 );
+                let can_run = self.driver_plan_confirmed && !self.driver_queue_in_progress;
+                if pill_button(ui, "Установить выбранные драйверы", p.cta_bg, p.cta_fg, can_run)
+                    .clicked()
+                {
+                    self.start_driver_queue(ui.ctx());
+                }
+            }
+            if self.driver_queue_in_progress {
+                ui.label(RichText::new("Очередь выполняется в фоне; не выключайте компьютер.").size(11.0).color(p.warn_fg));
             }
         });
     }
@@ -1981,6 +2056,7 @@ fn collect_visible_candidates<'a>(
 impl eframe::App for AppState {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_driver_search(ui.ctx());
+        self.poll_driver_queue(ui.ctx());
         self.handle_dropped_files(ui.ctx());
         let p = self.palette();
         apply_visuals(ui.ctx(), p);
