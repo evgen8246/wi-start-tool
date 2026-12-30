@@ -1,0 +1,542 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::core::model::{
+    is_known_handler, Action, ActionScan, Catalog, OperationResult, OperationStatus, Plan,
+    PlanItem, RegSnapshot, Reversibility, RunLog, ScanResult, SystemInfo, PLAN_SCHEMA_VERSION,
+    RUN_LOG_SCHEMA_VERSION, SCAN_SCHEMA_VERSION,
+};
+
+pub trait SystemProbe {
+    fn detect_system(&self) -> Result<SystemInfo, String>;
+}
+
+pub trait StateBackend: SystemProbe {
+    fn read_state(&self, action: &Action) -> Result<RegSnapshot, String>;
+    fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String>;
+    fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String>;
+}
+
+pub trait RunStorage {
+    fn acquire_lock(&self) -> Result<Box<dyn std::any::Any>, String>;
+    fn save_plan(&self, plan: &Plan) -> Result<(), String>;
+    fn save_log(&self, log: &RunLog) -> Result<(), String>;
+    fn find_interrupted_logs(&self) -> Result<Vec<RunLog>, String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confirmations {
+    pub plan_confirmed: bool,
+    pub irreversible_confirmed: bool,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn generate_plan_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("plan-{nanos}-{}", std::process::id())
+}
+
+fn action_map(catalog: &Catalog) -> HashMap<&str, &Action> {
+    catalog.actions.iter().map(|a| (a.id.as_str(), a)).collect()
+}
+
+/// Read-only scan bound to the detected OS build and current user SID.
+pub fn run_scan(backend: &dyn StateBackend, catalog: &Catalog) -> Result<ScanResult, String> {
+    let system = backend.detect_system()?;
+    let target_ok = system.is_supported_v1_target();
+
+    let actions = catalog
+        .actions
+        .iter()
+        .map(|action| {
+            if !target_ok {
+                return ActionScan {
+                    action_id: action.id.clone(),
+                    applicable: false,
+                    current_state: "unknown".to_string(),
+                    skip_reason: Some(format!(
+                        "unsupported target: {} {} {} ({})",
+                        system.os_name,
+                        system.edition_id,
+                        system.architecture,
+                        system.full_build()
+                    )),
+                    estimated_bytes: None,
+                };
+            }
+            if !is_known_handler(&action.handler) {
+                return ActionScan {
+                    action_id: action.id.clone(),
+                    applicable: false,
+                    current_state: "unknown".to_string(),
+                    skip_reason: Some(format!("unknown handler '{}'", action.handler)),
+                    estimated_bytes: None,
+                };
+            }
+            match backend.read_state(action) {
+                Ok(snapshot) => ActionScan {
+                    action_id: action.id.clone(),
+                    applicable: true,
+                    current_state: snapshot.describe(),
+                    skip_reason: None,
+                    estimated_bytes: None,
+                },
+                Err(err) => ActionScan {
+                    action_id: action.id.clone(),
+                    applicable: false,
+                    current_state: "error".to_string(),
+                    skip_reason: Some(err),
+                    estimated_bytes: None,
+                },
+            }
+        })
+        .collect();
+
+    Ok(ScanResult {
+        schema_version: SCAN_SCHEMA_VERSION,
+        catalog_version: catalog.catalog_version,
+        system,
+        actions,
+    })
+}
+
+pub fn build_plan(
+    backend: &dyn StateBackend,
+    catalog: &Catalog,
+    selected_ids: &[String],
+) -> Result<Plan, String> {
+    if selected_ids.is_empty() {
+        return Err("no actions selected for plan".to_string());
+    }
+
+    let scan = run_scan(backend, catalog)?;
+    let actions = action_map(catalog);
+    let scan_map: HashMap<&str, &ActionScan> = scan
+        .actions
+        .iter()
+        .map(|s| (s.action_id.as_str(), s))
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut items = Vec::with_capacity(selected_ids.len());
+    for (idx, id) in selected_ids.iter().enumerate() {
+        if !seen.insert(id.as_str()) {
+            return Err(format!("duplicate action ID '{id}' in selection"));
+        }
+        let action = actions
+            .get(id.as_str())
+            .ok_or_else(|| format!("unknown action ID '{id}'"))?;
+        let action_scan = scan_map
+            .get(id.as_str())
+            .ok_or_else(|| format!("missing scan state for '{id}'"))?;
+        if !action_scan.applicable {
+            let reason = action_scan
+                .skip_reason
+                .as_deref()
+                .unwrap_or("not applicable");
+            return Err(format!("action '{id}' is not applicable: {reason}"));
+        }
+
+        items.push(PlanItem {
+            action_id: action.id.clone(),
+            order: idx as u32,
+            observed_state: action_scan.current_state.clone(),
+            requires_admin: action.requires_admin,
+            reversibility: action.reversibility.clone(),
+            installer_path: None,
+            installer_sha256: None,
+            publisher: None,
+            args: Vec::new(),
+        });
+    }
+
+    Ok(Plan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        catalog_version: catalog.catalog_version,
+        plan_id: generate_plan_id(),
+        target_build: scan.system.full_build(),
+        target_user_sid: scan.system.user_sid,
+        items,
+    })
+}
+
+pub fn irreversible_items<'a>(plan: &'a Plan) -> Vec<&'a PlanItem> {
+    plan.items
+        .iter()
+        .filter(|i| i.reversibility != Reversibility::Reversible)
+        .collect()
+}
+
+pub fn validate_plan(plan: &Plan, catalog: &Catalog, system: &SystemInfo) -> Result<(), String> {
+    if plan.schema_version != PLAN_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported plan schema_version {}, expected {PLAN_SCHEMA_VERSION}",
+            plan.schema_version
+        ));
+    }
+    if plan.catalog_version != catalog.catalog_version {
+        return Err(format!(
+            "plan catalog_version {} does not match current catalog_version {}",
+            plan.catalog_version, catalog.catalog_version
+        ));
+    }
+    if plan.target_build != system.full_build() {
+        return Err(format!(
+            "stale plan: built for Windows build {}, current is {}",
+            plan.target_build,
+            system.full_build()
+        ));
+    }
+    if plan.target_user_sid != system.user_sid {
+        return Err(format!(
+            "user SID mismatch (e.g. UAC switched account): plan targets {}, current is {}",
+            plan.target_user_sid, system.user_sid
+        ));
+    }
+
+    let actions = action_map(catalog);
+    let mut seen = HashSet::new();
+    for item in &plan.items {
+        if !seen.insert(item.action_id.as_str()) {
+            return Err(format!("duplicate action ID '{}' in plan", item.action_id));
+        }
+        let action = actions
+            .get(item.action_id.as_str())
+            .ok_or_else(|| format!("unknown action ID '{}' in plan", item.action_id))?;
+        if !is_known_handler(&action.handler) {
+            return Err(format!("unknown handler '{}' in catalog", action.handler));
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_plan(
+    backend: &dyn StateBackend,
+    storage: &dyn RunStorage,
+    catalog: &Catalog,
+    plan: &Plan,
+    confirmations: Confirmations,
+) -> Result<RunLog, String> {
+    let _lock = storage.acquire_lock()?;
+    let system = backend.detect_system()?;
+    validate_plan(plan, catalog, &system)?;
+
+    if !confirmations.plan_confirmed {
+        return Err("plan execution cancelled: plan was not confirmed".to_string());
+    }
+    if !irreversible_items(plan).is_empty() && !confirmations.irreversible_confirmed {
+        return Err(
+            "plan execution cancelled: irreversible operations were not confirmed".to_string(),
+        );
+    }
+
+    let actions = action_map(catalog);
+    let mut log = RunLog {
+        schema_version: RUN_LOG_SCHEMA_VERSION,
+        plan_id: plan.plan_id.clone(),
+        started_at_unix: unix_now(),
+        finished_at_unix: None,
+        operations: Vec::with_capacity(plan.items.len()),
+    };
+    storage.save_log(&log)?;
+
+    for item in &plan.items {
+        let action = actions[item.action_id.as_str()];
+        let current = match backend.read_state(action) {
+            Ok(s) => s,
+            Err(e) => {
+                log.operations.push(OperationResult {
+                    action_id: item.action_id.clone(),
+                    status: OperationStatus::Failed,
+                    reason: Some(format!("failed to read current state: {e}")),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: None,
+                });
+                storage.save_log(&log)?;
+                continue;
+            }
+        };
+
+        if current.describe() != item.observed_state {
+            log.operations.push(OperationResult {
+                action_id: item.action_id.clone(),
+                status: OperationStatus::Skipped,
+                reason: Some(format!(
+                    "state changed since plan was built: expected '{}', found '{}'",
+                    item.observed_state,
+                    current.describe()
+                )),
+                exit_code: None,
+                reboot_required: false,
+                previous_value: None,
+                verified_state: Some(current.describe()),
+            });
+            storage.save_log(&log)?;
+            continue;
+        }
+
+        let prev_json = if action.reversibility == Reversibility::Reversible {
+            Some(
+                serde_json::to_value(&current)
+                    .map_err(|e| format!("failed to serialize snapshot: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        let op_idx = log.operations.len();
+        log.operations.push(OperationResult {
+            action_id: item.action_id.clone(),
+            status: OperationStatus::InProgress,
+            reason: None,
+            exit_code: None,
+            reboot_required: false,
+            previous_value: prev_json,
+            verified_state: None,
+        });
+
+        // For reversible settings, persist the snapshot BEFORE mutating OS state.
+        if let Err(err) = storage.save_log(&log) {
+            log.operations[op_idx].status = OperationStatus::Skipped;
+            log.operations[op_idx].reason = Some(format!("snapshot write failed: {err}"));
+            continue;
+        }
+
+        match backend.apply_action(action) {
+            Ok(verified) => {
+                log.operations[op_idx].status = OperationStatus::Applied;
+                log.operations[op_idx].verified_state = Some(verified.describe());
+            }
+            Err(err) => {
+                log.operations[op_idx].status = OperationStatus::Failed;
+                log.operations[op_idx].reason = Some(err);
+            }
+        }
+        storage.save_log(&log)?;
+    }
+
+    log.finished_at_unix = Some(unix_now());
+    storage.save_log(&log)?;
+    Ok(log)
+}
+
+pub fn rollback_log(
+    backend: &dyn StateBackend,
+    storage: &dyn RunStorage,
+    catalog: &Catalog,
+    source_log: &RunLog,
+    overwrite_conflicts: bool,
+) -> Result<RunLog, String> {
+    let _lock = storage.acquire_lock()?;
+    let _system = backend.detect_system()?;
+    let actions = action_map(catalog);
+
+    let mut rollback = RunLog {
+        schema_version: RUN_LOG_SCHEMA_VERSION,
+        plan_id: format!("{}-rollback", source_log.plan_id),
+        started_at_unix: unix_now(),
+        finished_at_unix: None,
+        operations: Vec::new(),
+    };
+
+    for op in source_log.operations.iter().rev() {
+        if op.status != OperationStatus::Applied {
+            continue;
+        }
+        let Some(prev_val) = &op.previous_value else {
+            rollback.operations.push(OperationResult {
+                action_id: op.action_id.clone(),
+                status: OperationStatus::Skipped,
+                reason: Some("no snapshot recorded".to_string()),
+                exit_code: None,
+                reboot_required: false,
+                previous_value: None,
+                verified_state: None,
+            });
+            continue;
+        };
+        let Some(action) = actions.get(op.action_id.as_str()) else {
+            rollback.operations.push(OperationResult {
+                action_id: op.action_id.clone(),
+                status: OperationStatus::Failed,
+                reason: Some("action missing from current catalog".to_string()),
+                exit_code: None,
+                reboot_required: false,
+                previous_value: None,
+                verified_state: None,
+            });
+            continue;
+        };
+        let target: RegSnapshot = match serde_json::from_value(prev_val.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                rollback.operations.push(OperationResult {
+                    action_id: op.action_id.clone(),
+                    status: OperationStatus::Failed,
+                    reason: Some(format!("invalid snapshot: {e}")),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: None,
+                });
+                continue;
+            }
+        };
+
+        let current = match backend.read_state(action) {
+            Ok(s) => s,
+            Err(e) => {
+                rollback.operations.push(OperationResult {
+                    action_id: op.action_id.clone(),
+                    status: OperationStatus::Failed,
+                    reason: Some(format!("failed to read current state: {e}")),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: None,
+                });
+                continue;
+            }
+        };
+
+        if let Some(expected) = &op.verified_state {
+            if current.describe() != *expected && !overwrite_conflicts {
+                rollback.operations.push(OperationResult {
+                    action_id: op.action_id.clone(),
+                    status: OperationStatus::Skipped,
+                    reason: Some(format!(
+                        "external conflict: expected '{expected}', found '{}'",
+                        current.describe()
+                    )),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: Some(current.describe()),
+                });
+                continue;
+            }
+        }
+
+        match backend.restore_state(action, &target) {
+            Ok(verified) if verified == target => {
+                rollback.operations.push(OperationResult {
+                    action_id: op.action_id.clone(),
+                    status: OperationStatus::Applied,
+                    reason: Some("restored and verified".to_string()),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: Some(verified.describe()),
+                });
+            }
+            Ok(verified) => {
+                rollback.operations.push(OperationResult {
+                    action_id: op.action_id.clone(),
+                    status: OperationStatus::Failed,
+                    reason: Some(format!(
+                        "verification mismatch: expected '{}', got '{}'",
+                        target.describe(),
+                        verified.describe()
+                    )),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: Some(verified.describe()),
+                });
+            }
+            Err(err) => {
+                rollback.operations.push(OperationResult {
+                    action_id: op.action_id.clone(),
+                    status: OperationStatus::Failed,
+                    reason: Some(err),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: None,
+                });
+            }
+        }
+    }
+
+    rollback.finished_at_unix = Some(unix_now());
+    storage.save_log(&rollback)?;
+    Ok(rollback)
+}
+
+/// Shared human-readable scan summary used by both CLI and GUI.
+pub fn format_scan_human(result: &ScanResult) -> String {
+    let s = &result.system;
+    let mut out = format!(
+        "OS: {} {} {} ({})\nArch: {}\nUser SID: {}\nElevated: {}\nTarget v1 supported: {}\nCatalog v{} (schema {}): {} actions",
+        s.os_name,
+        s.edition_id,
+        s.display_version,
+        s.full_build(),
+        s.architecture,
+        s.user_sid,
+        s.is_elevated,
+        s.is_supported_v1_target(),
+        result.catalog_version,
+        result.schema_version,
+        result.actions.len()
+    );
+    for action in &result.actions {
+        let status = if action.applicable {
+            "applicable"
+        } else {
+            "skipped"
+        };
+        out.push_str(&format!(
+            "\n- {} [{}]: {}",
+            action.action_id, status, action.current_state
+        ));
+        if let Some(reason) = &action.skip_reason {
+            out.push_str(&format!(" ({reason})"));
+        }
+    }
+    out
+}
+
+pub fn format_plan_human(plan: &Plan) -> String {
+    let mut out = format!(
+        "Plan {} (catalog v{}, build {}, SID {}):",
+        plan.plan_id, plan.catalog_version, plan.target_build, plan.target_user_sid
+    );
+    for item in &plan.items {
+        out.push_str(&format!(
+            "\n- #{}: {} | state={} | admin={} | {:?}",
+            item.order, item.action_id, item.observed_state, item.requires_admin, item.reversibility
+        ));
+    }
+    out
+}
+
+pub fn format_log_human(log: &RunLog) -> String {
+    let state = if log.finished_at_unix.is_some() {
+        "finished"
+    } else {
+        "INTERRUPTED"
+    };
+    let mut out = format!("RunLog {} [{}]:", log.plan_id, state);
+    for op in &log.operations {
+        out.push_str(&format!("\n- {} [{:?}]", op.action_id, op.status));
+        if let Some(v) = &op.verified_state {
+            out.push_str(&format!(" verified={v}"));
+        }
+        if let Some(r) = &op.reason {
+            out.push_str(&format!(" ({r})"));
+        }
+    }
+    out
+}

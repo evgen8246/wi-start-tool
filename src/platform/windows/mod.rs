@@ -1,4 +1,4 @@
-use crate::core::{SystemInfo, SystemProbe};
+use crate::core::{Action, RegSnapshot, StateBackend, SystemInfo, SystemProbe};
 
 pub struct WindowsProbe;
 
@@ -31,6 +31,36 @@ impl SystemProbe for WindowsProbe {
     }
 }
 
+#[cfg(windows)]
+impl StateBackend for WindowsProbe {
+    fn read_state(&self, action: &Action) -> Result<RegSnapshot, String> {
+        match action.handler.as_str() {
+            "hkcu_advertising_id" => win32::read_advertising_id(),
+            other => Err(format!("unsupported handler '{other}'")),
+        }
+    }
+
+    fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String> {
+        match action.handler.as_str() {
+            "hkcu_advertising_id" => {
+                win32::write_advertising_id(&RegSnapshot::Dword { value: 0 })?;
+                win32::read_advertising_id()
+            }
+            other => Err(format!("unsupported handler '{other}'")),
+        }
+    }
+
+    fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String> {
+        match action.handler.as_str() {
+            "hkcu_advertising_id" => {
+                win32::write_advertising_id(target)?;
+                win32::read_advertising_id()
+            }
+            other => Err(format!("unsupported handler '{other}'")),
+        }
+    }
+}
+
 #[cfg(not(windows))]
 impl SystemProbe for WindowsProbe {
     fn detect_system(&self) -> Result<SystemInfo, String> {
@@ -38,23 +68,43 @@ impl SystemProbe for WindowsProbe {
     }
 }
 
+#[cfg(not(windows))]
+impl StateBackend for WindowsProbe {
+    fn read_state(&self, _action: &Action) -> Result<RegSnapshot, String> {
+        Err("WindowsProbe is only supported on Windows".to_string())
+    }
+    fn apply_action(&self, _action: &Action) -> Result<RegSnapshot, String> {
+        Err("WindowsProbe is only supported on Windows".to_string())
+    }
+    fn restore_state(&self, _action: &Action, _target: &RegSnapshot) -> Result<RegSnapshot, String> {
+        Err("WindowsProbe is only supported on Windows".to_string())
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
+    use crate::core::RegSnapshot;
     use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL,
+    };
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TokenUser, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
-        REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+        REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::System::SystemInformation::{
         GetNativeSystemInfo, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_ARM64,
         PROCESSOR_ARCHITECTURE_INTEL, SYSTEM_INFO,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const ADV_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo");
+    const ADV_VAL: PCWSTR = w!("Enabled");
 
     pub struct CurrentVersion {
         pub edition_id: String,
@@ -79,6 +129,80 @@ mod win32 {
                 let _ = CloseHandle(self.0);
             }
         }
+    }
+
+    pub fn read_advertising_id() -> Result<RegSnapshot, String> {
+        let mut key = HKEY::default();
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, ADV_KEY, Some(0), KEY_READ, &mut key) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(RegSnapshot::Absent);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegOpenKeyExW(AdvertisingInfo) failed: {}", status.0));
+        }
+        let _guard = KeyGuard(key);
+
+        let mut buf = [0u8; 4];
+        let mut size: u32 = 4;
+        let mut val_type = REG_VALUE_TYPE::default();
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                ADV_VAL,
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(RegSnapshot::Absent);
+        }
+        if status != ERROR_SUCCESS || val_type != REG_DWORD || size != 4 {
+            return Err(format!("RegQueryValueExW(Enabled) failed: {}", status.0));
+        }
+        Ok(RegSnapshot::Dword {
+            value: u32::from_le_bytes(buf),
+        })
+    }
+
+    pub fn write_advertising_id(target: &RegSnapshot) -> Result<(), String> {
+        let mut key = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                ADV_KEY,
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegCreateKeyExW(AdvertisingInfo) failed: {}", status.0));
+        }
+        let _guard = KeyGuard(key);
+
+        match target {
+            RegSnapshot::Absent => {
+                let status = unsafe { RegDeleteValueW(key, ADV_VAL) };
+                if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+                    return Err(format!("RegDeleteValueW(Enabled) failed: {}", status.0));
+                }
+            }
+            RegSnapshot::Dword { value } => {
+                let bytes = value.to_le_bytes();
+                let status =
+                    unsafe { RegSetValueExW(key, ADV_VAL, Some(0), REG_DWORD, Some(&bytes)) };
+                if status != ERROR_SUCCESS {
+                    return Err(format!("RegSetValueExW(Enabled) failed: {}", status.0));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn read_current_version() -> Result<CurrentVersion, String> {

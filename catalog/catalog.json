@@ -1,5 +1,17 @@
 {
   "schema_version": 1,
   "catalog_version": 1,
-  "actions": []
+  "actions": [
+    {
+      "id": "privacy-advertising-id",
+      "version": 1,
+      "title": "Disable Advertising ID",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Disables personalized ads via Windows Advertising ID for the current user.",
+      "reversibility": "reversible",
+      "handler": "hkcu_advertising_id"
+    }
+  ]
 }

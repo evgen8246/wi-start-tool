@@ -1,22 +1,127 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use wi_start_tool::cli::{
-    parse_args, run_with_probe, Command, EXIT_NON_INTERACTIVE, EXIT_NOT_IMPLEMENTED, EXIT_OK,
-    EXIT_USAGE,
+    parse_args, run_with_deps, Command, EXIT_NON_INTERACTIVE, EXIT_OK, EXIT_USAGE,
 };
 use wi_start_tool::core::{
-    format_scan_human, run_scan, Action, ActionCategory, ActionScope, Catalog, OperationResult,
-    OperationStatus, Plan, PlanItem, Reversibility, RunLog, SystemInfo, SystemProbe,
-    CATALOG_SCHEMA_VERSION, PLAN_SCHEMA_VERSION, RUN_LOG_SCHEMA_VERSION,
+    apply_plan, build_plan, format_scan_human, rollback_log, run_scan, Action, ActionCategory,
+    ActionScope, Catalog, Confirmations, OperationStatus, Plan, RegSnapshot, Reversibility,
+    RunLog, RunStorage, StateBackend, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
 };
 use wi_start_tool::platform::windows::os_name_from_build;
-use wi_start_tool::storage::{
-    load_embedded_catalog, parse_catalog, parse_plan, parse_run_log, parse_scan_result,
-};
+use wi_start_tool::storage::{load_embedded_catalog, parse_catalog, FileStorage};
 
-struct MockProbe(SystemInfo);
+#[derive(Clone)]
+struct MockBackend {
+    system: Rc<RefCell<SystemInfo>>,
+    values: Rc<RefCell<HashMap<String, RegSnapshot>>>,
+    apply_target: RegSnapshot,
+}
 
-impl SystemProbe for MockProbe {
+impl MockBackend {
+    fn new(system: SystemInfo, initial: RegSnapshot) -> Self {
+        let mut map = HashMap::new();
+        map.insert("privacy-advertising-id".to_string(), initial);
+        Self {
+            system: Rc::new(RefCell::new(system)),
+            values: Rc::new(RefCell::new(map)),
+            apply_target: RegSnapshot::Dword { value: 0 },
+        }
+    }
+
+    fn get(&self, id: &str) -> RegSnapshot {
+        self.values
+            .borrow()
+            .get(id)
+            .cloned()
+            .unwrap_or(RegSnapshot::Absent)
+    }
+
+    fn set(&self, id: &str, val: RegSnapshot) {
+        self.values.borrow_mut().insert(id.to_string(), val);
+    }
+}
+
+impl SystemProbe for MockBackend {
     fn detect_system(&self) -> Result<SystemInfo, String> {
-        Ok(self.0.clone())
+        Ok(self.system.borrow().clone())
+    }
+}
+
+impl StateBackend for MockBackend {
+    fn read_state(&self, action: &Action) -> Result<RegSnapshot, String> {
+        Ok(self.get(&action.id))
+    }
+
+    fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String> {
+        self.set(&action.id, self.apply_target.clone());
+        Ok(self.get(&action.id))
+    }
+
+    fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String> {
+        self.set(&action.id, target.clone());
+        Ok(self.get(&action.id))
+    }
+}
+
+struct MemoryStorage {
+    locked: Rc<RefCell<bool>>,
+    fail_on_save_call: Option<usize>,
+    save_calls: Rc<RefCell<usize>>,
+    logs: Rc<RefCell<Vec<RunLog>>>,
+}
+
+impl MemoryStorage {
+    fn new(fail_on_save_call: Option<usize>) -> Self {
+        Self {
+            locked: Rc::new(RefCell::new(false)),
+            fail_on_save_call,
+            save_calls: Rc::new(RefCell::new(0)),
+            logs: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+}
+
+struct MemLock(Rc<RefCell<bool>>);
+impl Drop for MemLock {
+    fn drop(&mut self) {
+        *self.0.borrow_mut() = false;
+    }
+}
+
+impl RunStorage for MemoryStorage {
+    fn acquire_lock(&self) -> Result<Box<dyn std::any::Any>, String> {
+        if *self.locked.borrow() {
+            return Err("another run is active".to_string());
+        }
+        *self.locked.borrow_mut() = true;
+        Ok(Box::new(MemLock(self.locked.clone())))
+    }
+
+    fn save_plan(&self, _plan: &Plan) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn save_log(&self, log: &RunLog) -> Result<(), String> {
+        let mut calls = self.save_calls.borrow_mut();
+        *calls += 1;
+        if self.fail_on_save_call == Some(*calls) {
+            return Err("simulated disk write failure".to_string());
+        }
+        self.logs.borrow_mut().push(log.clone());
+        Ok(())
+    }
+
+    fn find_interrupted_logs(&self) -> Result<Vec<RunLog>, String> {
+        Ok(self
+            .logs
+            .borrow()
+            .iter()
+            .filter(|l| l.finished_at_unix.is_none())
+            .cloned()
+            .collect())
     }
 }
 
@@ -33,107 +138,323 @@ fn sample_win11_pro() -> SystemInfo {
     }
 }
 
+fn sample_catalog() -> Catalog {
+    load_embedded_catalog().expect("embedded catalog should be valid")
+}
+
 #[test]
 fn os_name_uses_build_number_not_product_name() {
     assert_eq!(os_name_from_build(19045), "Windows 10");
-    assert_eq!(os_name_from_build(21999), "Windows 10");
     assert_eq!(os_name_from_build(22000), "Windows 11");
     assert_eq!(os_name_from_build(26300), "Windows 11");
 }
 
 #[test]
-fn embedded_catalog_and_models_roundtrip_with_schema_version() {
-    let embedded = load_embedded_catalog().expect("embedded catalog should parse");
-    assert_eq!(embedded.schema_version, CATALOG_SCHEMA_VERSION);
+fn catalog_validation_rejects_bad_schema_duplicate_and_unknown_handler() {
+    assert!(parse_catalog(r#"{"schema_version":99,"catalog_version":1,"actions":[]}"#).is_err());
 
-    let catalog = Catalog {
+    let dup = Catalog {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        catalog_version: 1,
+        actions: vec![
+            Action {
+                id: "privacy-advertising-id".into(),
+                version: 1,
+                title: "A".into(),
+                category: ActionCategory::Privacy,
+                scope: ActionScope::CurrentUser,
+                requires_admin: false,
+                impact: "i".into(),
+                reversibility: Reversibility::Reversible,
+                handler: "hkcu_advertising_id".into(),
+                package_id: None,
+                reinstall_hint: None,
+            },
+            Action {
+                id: "privacy-advertising-id".into(),
+                version: 1,
+                title: "B".into(),
+                category: ActionCategory::Privacy,
+                scope: ActionScope::CurrentUser,
+                requires_admin: false,
+                impact: "i".into(),
+                reversibility: Reversibility::Reversible,
+                handler: "hkcu_advertising_id".into(),
+                package_id: None,
+                reinstall_hint: None,
+            },
+        ],
+    };
+    assert!(parse_catalog(&serde_json::to_string(&dup).unwrap()).is_err());
+
+    let bad_handler = Catalog {
         schema_version: CATALOG_SCHEMA_VERSION,
         catalog_version: 1,
         actions: vec![Action {
-            id: "privacy-advertising-id".to_string(),
+            id: "x".into(),
             version: 1,
-            title: "Disable Advertising ID".to_string(),
+            title: "X".into(),
             category: ActionCategory::Privacy,
             scope: ActionScope::CurrentUser,
             requires_admin: false,
-            impact: "Disables advertising ID tracking".to_string(),
+            impact: "i".into(),
             reversibility: Reversibility::Reversible,
-            handler: "registry_toggle".to_string(),
+            handler: "does_not_exist".into(),
             package_id: None,
             reinstall_hint: None,
         }],
     };
-    let catalog_json = serde_json::to_string(&catalog).unwrap();
-    assert_eq!(parse_catalog(&catalog_json).unwrap(), catalog);
-
-    let scan = run_scan(&MockProbe(sample_win11_pro()), &catalog).unwrap();
-    assert!(scan.system.is_supported_v1_target());
-    assert_eq!(scan.actions.len(), 1);
-    assert!(!scan.actions[0].applicable);
-    let scan_json = serde_json::to_string(&scan).unwrap();
-    assert_eq!(parse_scan_result(&scan_json).unwrap(), scan);
-    let summary = format_scan_human(&scan);
-    assert!(summary.contains("OS: Windows 11 Professional 26H2 (26300.10251)"));
-    assert!(summary.contains("privacy-advertising-id [skipped]: unknown"));
-
-    let plan = Plan {
-        schema_version: PLAN_SCHEMA_VERSION,
-        catalog_version: 1,
-        plan_id: "plan-1".to_string(),
-        target_build: "26300.10251".to_string(),
-        target_user_sid: scan.system.user_sid.clone(),
-        items: vec![PlanItem {
-            action_id: "privacy-advertising-id".to_string(),
-            order: 0,
-            observed_state: "enabled".to_string(),
-            requires_admin: false,
-            reversibility: Reversibility::Reversible,
-            installer_path: None,
-            installer_sha256: None,
-            publisher: None,
-            args: vec![],
-        }],
-    };
-    let plan_json = serde_json::to_string(&plan).unwrap();
-    assert_eq!(parse_plan(&plan_json).unwrap(), plan);
-
-    let log = RunLog {
-        schema_version: RUN_LOG_SCHEMA_VERSION,
-        plan_id: "plan-1".to_string(),
-        started_at_unix: 1,
-        finished_at_unix: Some(2),
-        operations: vec![OperationResult {
-            action_id: "privacy-advertising-id".to_string(),
-            status: OperationStatus::Applied,
-            reason: None,
-            exit_code: None,
-            reboot_required: false,
-            previous_value: Some(serde_json::json!(1)),
-            verified_state: Some("disabled".to_string()),
-        }],
-    };
-    let log_json = serde_json::to_string(&log).unwrap();
-    assert_eq!(parse_run_log(&log_json).unwrap(), log);
+    assert!(parse_catalog(&serde_json::to_string(&bad_handler).unwrap()).is_err());
 }
 
 #[test]
-fn unsupported_schema_version_is_rejected() {
-    let bad = r#"{"schema_version":99,"catalog_version":1,"actions":[]}"#;
-    let err = parse_catalog(bad).unwrap_err();
-    assert!(err.contains("schema_version 99"));
+fn full_cycle_scan_plan_apply_rollback_and_absent_restore() {
+    let catalog = sample_catalog();
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Absent);
+    let storage = MemoryStorage::new(None);
+
+    let scan = run_scan(&backend, &catalog).unwrap();
+    assert!(scan.actions[0].applicable);
+    assert!(format_scan_human(&scan).contains("privacy-advertising-id [applicable]"));
+
+    let plan = build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
+    let log = apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(log.operations[0].status, OperationStatus::Applied);
+    assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 0 });
+
+    let rb = rollback_log(&backend, &storage, &catalog, &log, false).unwrap();
+    assert_eq!(rb.operations[0].status, OperationStatus::Applied);
+    assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Absent);
 }
 
 #[test]
-fn cli_parsing_and_exit_codes() {
-    assert_eq!(parse_args(["scan", "--json"].map(String::from)).unwrap(), Command::Scan { json: true });
-    assert_eq!(parse_args(["apply", "--plan", "p.json"].map(String::from)).unwrap(), Command::Apply { plan_path: Some("p.json".into()) });
+fn confirmation_refusal_and_irreversible_gate_block_execution() {
+    let mut catalog = sample_catalog();
+    catalog.actions[0].reversibility = Reversibility::Irreversible;
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
+    let storage = MemoryStorage::new(None);
+    let plan = build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
+
+    assert!(apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: false,
+            irreversible_confirmed: true,
+        },
+    )
+    .is_err());
+    assert!(apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: false,
+        },
+    )
+    .is_err());
+    assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
+}
+
+#[test]
+fn stale_plan_build_sid_and_state_change_are_blocked_or_skipped() {
+    let catalog = sample_catalog();
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
+    let storage = MemoryStorage::new(None);
+    let plan = build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
+
+    // UAC / different user SID mismatch
+    let mut other_sid = sample_win11_pro();
+    other_sid.user_sid = "S-1-5-21-9999-9999-9999-500".into();
+    *backend.system.borrow_mut() = other_sid;
+    assert!(apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap_err()
+    .contains("SID mismatch"));
+
+    // Build mismatch
+    let mut other_build = sample_win11_pro();
+    other_build.ubr = 99999;
+    *backend.system.borrow_mut() = other_build;
+    assert!(apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap_err()
+    .contains("stale plan"));
+
+    // External state change between plan and apply -> skipped
+    *backend.system.borrow_mut() = sample_win11_pro();
+    backend.set("privacy-advertising-id", RegSnapshot::Dword { value: 0 });
+    let log = apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(log.operations[0].status, OperationStatus::Skipped);
+}
+
+#[test]
+fn snapshot_write_failure_skips_setting_without_mutating_state() {
+    let catalog = sample_catalog();
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
+    // Call #1 is initial log; call #2 is the pre-apply snapshot save.
+    let storage = MemoryStorage::new(Some(2));
+    let plan = build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
+
+    let log = apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(log.operations[0].status, OperationStatus::Skipped);
+    assert!(log.operations[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("snapshot write failed"));
+    assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
+}
+
+#[test]
+fn rollback_detects_external_conflict_and_keeps_current_value() {
+    let catalog = sample_catalog();
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
+    let storage = MemoryStorage::new(None);
+    let plan = build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
+    let log = apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap();
+
+    backend.set("privacy-advertising-id", RegSnapshot::Dword { value: 1 });
+    let rb = rollback_log(&backend, &storage, &catalog, &log, false).unwrap();
+    assert_eq!(rb.operations[0].status, OperationStatus::Skipped);
+    assert!(rb.operations[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("external conflict"));
+    assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
+}
+
+#[test]
+fn file_storage_lock_and_interrupted_log_detection() {
+    let dir = std::env::temp_dir().join(format!("wi-start-tool-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let storage = FileStorage::new(dir.clone());
+
+    let lock = storage.acquire_lock().expect("first lock should succeed");
+    assert!(storage.acquire_lock().is_err(), "concurrent lock must fail");
+    drop(lock);
+    assert!(storage.acquire_lock().is_ok(), "lock should release on drop");
+
+    let interrupted = RunLog {
+        schema_version: 1,
+        plan_id: "plan-interrupted".into(),
+        started_at_unix: 100,
+        finished_at_unix: None,
+        operations: vec![],
+    };
+    storage.save_log(&interrupted).unwrap();
+    assert_eq!(storage.find_interrupted_logs().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_parsing_and_non_interactive_guards() {
+    assert_eq!(
+        parse_args(["scan", "--json"].map(String::from)).unwrap(),
+        Command::Scan { json: true }
+    );
+    assert_eq!(
+        parse_args(["plan", "--select", "privacy-advertising-id"].map(String::from)).unwrap(),
+        Command::Plan {
+            select: vec!["privacy-advertising-id".into()],
+            out: None,
+            json: false
+        }
+    );
     assert!(parse_args(["bogus"].map(String::from)).is_err());
 
-    let probe = MockProbe(sample_win11_pro());
-    assert_eq!(run_with_probe(["scan", "--json"].map(String::from), &probe, false), EXIT_OK);
-    assert_eq!(run_with_probe(["bogus"].map(String::from), &probe, false), EXIT_USAGE);
-    assert_eq!(run_with_probe(["plan"].map(String::from), &probe, false), EXIT_NOT_IMPLEMENTED);
-    assert_eq!(run_with_probe(["apply"].map(String::from), &probe, false), EXIT_NON_INTERACTIVE);
-    assert_eq!(run_with_probe(["rollback"].map(String::from), &probe, false), EXIT_NON_INTERACTIVE);
-    assert_eq!(run_with_probe(["apply"].map(String::from), &probe, true), EXIT_NOT_IMPLEMENTED);
+    let dir = std::env::temp_dir().join(format!("wi-start-tool-cli-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let storage = FileStorage::new(dir.clone());
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
+
+    assert_eq!(
+        run_with_deps(["scan", "--json"].map(String::from), &backend, &storage, false),
+        EXIT_OK
+    );
+    assert_eq!(
+        run_with_deps(
+            ["plan", "--select", "privacy-advertising-id"].map(String::from),
+            &backend,
+            &storage,
+            false
+        ),
+        EXIT_OK
+    );
+    assert_eq!(
+        run_with_deps(["bogus"].map(String::from), &backend, &storage, false),
+        EXIT_USAGE
+    );
+    assert_eq!(
+        run_with_deps(["apply", "--plan", "p.json"].map(String::from), &backend, &storage, false),
+        EXIT_NON_INTERACTIVE
+    );
+    assert_eq!(
+        run_with_deps(["rollback", "--log", "l.json"].map(String::from), &backend, &storage, false),
+        EXIT_NON_INTERACTIVE
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

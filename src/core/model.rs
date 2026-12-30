@@ -127,8 +127,31 @@ pub struct Plan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RegSnapshot {
+    Absent,
+    Dword { value: u32 },
+}
+
+impl RegSnapshot {
+    pub fn describe(&self) -> String {
+        match self {
+            RegSnapshot::Absent => "default (not set)".to_string(),
+            RegSnapshot::Dword { value: 0 } => "disabled (0)".to_string(),
+            RegSnapshot::Dword { value: 1 } => "enabled (1)".to_string(),
+            RegSnapshot::Dword { value } => format!("dword ({value})"),
+        }
+    }
+}
+
+pub fn is_known_handler(handler: &str) -> bool {
+    matches!(handler, "hkcu_advertising_id")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationStatus {
+    InProgress,
     Applied,
     Skipped,
     Failed,

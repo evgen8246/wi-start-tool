@@ -1,6 +1,11 @@
-use crate::core::model::{Catalog, Plan, RunLog, ScanResult};
-use crate::core::model::{
-    CATALOG_SCHEMA_VERSION, PLAN_SCHEMA_VERSION, RUN_LOG_SCHEMA_VERSION, SCAN_SCHEMA_VERSION,
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::core::{
+    is_known_handler, Catalog, Plan, RunLog, RunStorage, ScanResult, CATALOG_SCHEMA_VERSION,
+    PLAN_SCHEMA_VERSION, RUN_LOG_SCHEMA_VERSION, SCAN_SCHEMA_VERSION,
 };
 
 pub const EMBEDDED_CATALOG_JSON: &str = include_str!("../../catalog/catalog.json");
@@ -13,6 +18,22 @@ pub fn parse_catalog(json: &str) -> Result<Catalog, String> {
     let catalog: Catalog =
         serde_json::from_str(json).map_err(|e| format!("invalid catalog JSON: {e}"))?;
     check_schema("catalog", catalog.schema_version, CATALOG_SCHEMA_VERSION)?;
+
+    let mut ids = HashSet::new();
+    for action in &catalog.actions {
+        if action.id.trim().is_empty() || action.title.trim().is_empty() {
+            return Err("catalog action has empty id or title".to_string());
+        }
+        if !ids.insert(action.id.as_str()) {
+            return Err(format!("duplicate catalog action id '{}'", action.id));
+        }
+        if !is_known_handler(&action.handler) {
+            return Err(format!(
+                "catalog action '{}' references unknown handler '{}'",
+                action.id, action.handler
+            ));
+        }
+    }
     Ok(catalog)
 }
 
@@ -42,4 +63,146 @@ fn check_schema(kind: &str, got: u32, expected: u32) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Atomic file write: write temp file, sync, then rename over destination.
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid path without parent: {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("failed to create temp file {}: {e}", tmp.display()))?;
+    file.write_all(content)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("failed to write temp file {}: {e}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to replace {}: {e}", path.display())
+    })
+}
+
+pub struct LockGuard(PathBuf);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// File-backed storage rooted in the current user's local app data directory.
+/// shortcut: relies on Windows default %LOCALAPPDATA% ACLs (current user, SYSTEM, Admins); add explicit SDDL hardening if multi-user shared paths are introduced.
+pub struct FileStorage {
+    root: PathBuf,
+}
+
+impl FileStorage {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn default_user_storage() -> Result<Self, String> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| "LOCALAPPDATA environment variable is not set".to_string())?;
+        Ok(Self::new(PathBuf::from(base).join("wi-start-tool")))
+    }
+
+    pub fn plan_path(&self, plan_id: &str) -> PathBuf {
+        self.root.join("plans").join(format!("{plan_id}.json"))
+    }
+
+    pub fn log_path(&self, plan_id: &str) -> PathBuf {
+        self.root.join("logs").join(format!("{plan_id}.json"))
+    }
+
+    pub fn load_plan_file(&self, path: &Path) -> Result<Plan, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read plan {}: {e}", path.display()))?;
+        parse_plan(&text)
+    }
+
+    pub fn load_log_file(&self, path: &Path) -> Result<RunLog, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read log {}: {e}", path.display()))?;
+        parse_run_log(&text)
+    }
+
+    pub fn latest_applied_log(&self) -> Result<Option<RunLog>, String> {
+        let dir = self.root.join("logs");
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let mut logs = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| format!("read_dir failed: {e}"))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(log) = self.load_log_file(&path) {
+                if !log.plan_id.ends_with("-rollback") {
+                    logs.push(log);
+                }
+            }
+        }
+        logs.sort_by_key(|l| l.started_at_unix);
+        Ok(logs.pop())
+    }
+}
+
+impl RunStorage for FileStorage {
+    fn acquire_lock(&self) -> Result<Box<dyn std::any::Any>, String> {
+        fs::create_dir_all(&self.root)
+            .map_err(|e| format!("failed to create storage dir {}: {e}", self.root.display()))?;
+        let lock_path = self.root.join("active.lock");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|_| {
+                format!(
+                    "another operation is already active (lock file exists: {})",
+                    lock_path.display()
+                )
+            })?;
+        let _ = writeln!(file, "pid={}", std::process::id());
+        Ok(Box::new(LockGuard(lock_path)))
+    }
+
+    fn save_plan(&self, plan: &Plan) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(plan)
+            .map_err(|e| format!("failed to serialize plan: {e}"))?;
+        write_atomic(&self.plan_path(&plan.plan_id), &json)
+    }
+
+    fn save_log(&self, log: &RunLog) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(log)
+            .map_err(|e| format!("failed to serialize run log: {e}"))?;
+        write_atomic(&self.log_path(&log.plan_id), &json)
+    }
+
+    fn find_interrupted_logs(&self) -> Result<Vec<RunLog>, String> {
+        let dir = self.root.join("logs");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut interrupted = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| format!("read_dir failed: {e}"))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(log) = self.load_log_file(&path) {
+                if log.finished_at_unix.is_none() {
+                    interrupted.push(log);
+                }
+            }
+        }
+        Ok(interrupted)
+    }
 }

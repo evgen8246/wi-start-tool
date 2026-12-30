@@ -1,36 +1,63 @@
+use std::collections::HashSet;
+
 use eframe::egui;
 
-use crate::core::{format_scan_human, run_scan};
+use crate::core::{
+    apply_plan, build_plan, format_log_human, format_plan_human, format_scan_human,
+    irreversible_items, rollback_log, run_scan, Catalog, Confirmations, Plan, RunLog, RunStorage,
+    ScanResult,
+};
 use crate::platform::windows::WindowsProbe;
-use crate::storage::load_embedded_catalog;
+use crate::storage::{load_embedded_catalog, FileStorage};
 
 pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("wi-start-tool (v1 prototype)")
-            .with_inner_size([640.0, 400.0]),
+            .with_title("wi-start-tool (v1)")
+            .with_inner_size([720.0, 520.0]),
         ..Default::default()
     };
 
     eframe::run_native(
         "wi-start-tool",
         options,
-        Box::new(|_cc| Ok(Box::new(ScanApp::new()))),
+        Box::new(|_cc| Ok(Box::new(AppState::new()))),
     )
     .map_err(|e| format!("failed to launch GUI: {e}"))
 }
 
-struct ScanApp {
+struct AppState {
+    catalog: Option<Catalog>,
+    storage: Option<FileStorage>,
+    scan: Option<ScanResult>,
     summary: String,
     json: Option<String>,
+    selected: HashSet<String>,
+    plan: Option<Plan>,
+    plan_confirmed: bool,
+    irreversible_confirmed: bool,
+    last_log: Option<RunLog>,
+    log_text: String,
+    interrupted_count: usize,
     status: String,
 }
 
-impl ScanApp {
+impl AppState {
     fn new() -> Self {
+        let storage = FileStorage::default_user_storage().ok();
         let mut app = Self {
+            catalog: None,
+            storage,
+            scan: None,
             summary: String::new(),
             json: None,
+            selected: HashSet::new(),
+            plan: None,
+            plan_confirmed: false,
+            irreversible_confirmed: false,
+            last_log: None,
+            log_text: String::new(),
+            interrupted_count: 0,
             status: String::new(),
         };
         app.refresh();
@@ -38,11 +65,31 @@ impl ScanApp {
     }
 
     fn refresh(&mut self) {
-        let res = load_embedded_catalog().and_then(|catalog| run_scan(&WindowsProbe, &catalog));
-        match res {
+        let catalog = match load_embedded_catalog() {
+            Ok(c) => c,
+            Err(err) => {
+                self.summary = format!("error: {err}");
+                self.json = None;
+                self.status = "Ошибка загрузки каталога.".to_string();
+                return;
+            }
+        };
+        match run_scan(&WindowsProbe, &catalog) {
             Ok(scan) => {
                 self.summary = format_scan_human(&scan);
                 self.json = serde_json::to_string_pretty(&scan).ok();
+                self.scan = Some(scan);
+                self.catalog = Some(catalog);
+                self.plan = None;
+                self.plan_confirmed = false;
+                self.irreversible_confirmed = false;
+                if let Some(storage) = &self.storage {
+                    self.interrupted_count = storage
+                        .find_interrupted_logs()
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    self.last_log = storage.latest_applied_log().ok().flatten();
+                }
                 self.status = "Сканирование выполнено (только чтение).".to_string();
             }
             Err(err) => {
@@ -52,13 +99,93 @@ impl ScanApp {
             }
         }
     }
+
+    fn make_plan(&mut self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let ids: Vec<String> = self.selected.iter().cloned().collect();
+        match build_plan(&WindowsProbe, catalog, &ids) {
+            Ok(plan) => {
+                if let Some(storage) = &self.storage {
+                    let _ = storage.save_plan(&plan);
+                }
+                self.plan = Some(plan);
+                self.plan_confirmed = false;
+                self.irreversible_confirmed = false;
+                self.status = "План построен. Подтвердите выполнение.".to_string();
+            }
+            Err(err) => {
+                self.status = format!("Ошибка плана: {err}");
+            }
+        }
+    }
+
+    fn execute_plan(&mut self) {
+        let (Some(catalog), Some(storage), Some(plan)) =
+            (&self.catalog, &self.storage, &self.plan)
+        else {
+            self.status = "Хранилище или план недоступны.".to_string();
+            return;
+        };
+        match apply_plan(
+            &WindowsProbe,
+            storage,
+            catalog,
+            plan,
+            Confirmations {
+                plan_confirmed: self.plan_confirmed,
+                irreversible_confirmed: self.irreversible_confirmed,
+            },
+        ) {
+            Ok(log) => {
+                self.log_text = format_log_human(&log);
+                self.last_log = Some(log);
+                self.plan = None;
+                self.plan_confirmed = false;
+                self.irreversible_confirmed = false;
+                self.status = "Применение завершено.".to_string();
+            }
+            Err(err) => {
+                self.status = format!("Ошибка применения: {err}");
+            }
+        }
+    }
+
+    fn rollback_last(&mut self) {
+        let (Some(catalog), Some(storage), Some(source)) =
+            (&self.catalog, &self.storage, &self.last_log)
+        else {
+            self.status = "Нет журнала для отката.".to_string();
+            return;
+        };
+        match rollback_log(&WindowsProbe, storage, catalog, source, false) {
+            Ok(log) => {
+                self.log_text = format_log_human(&log);
+                self.status = "Откат завершён.".to_string();
+            }
+            Err(err) => {
+                self.status = format!("Ошибка отката: {err}");
+            }
+        }
+    }
 }
 
-impl eframe::App for ScanApp {
+impl eframe::App for AppState {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("wi-start-tool — сканирование системы");
-            ui.add_space(6.0);
+            ui.heading("wi-start-tool — v1");
+            ui.add_space(4.0);
+
+            if self.interrupted_count > 0 {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!(
+                        "Обнаружены незавершённые запуски: {}. Повторите сканирование и проверьте состояние.",
+                        self.interrupted_count
+                    ),
+                );
+            }
 
             ui.horizontal(|ui| {
                 if ui.button("Повторить сканирование").clicked() {
@@ -73,9 +200,23 @@ impl eframe::App for ScanApp {
                         self.status = "JSON скопирован в буфер обмена.".to_string();
                     }
                 }
+                if ui
+                    .add_enabled(!self.selected.is_empty(), egui::Button::new("Построить план"))
+                    .clicked()
+                {
+                    self.make_plan();
+                }
+                if ui
+                    .add_enabled(
+                        self.last_log.is_some(),
+                        egui::Button::new("Откатить последний запуск"),
+                    )
+                    .clicked()
+                {
+                    self.rollback_last();
+                }
             });
 
-            ui.add_space(4.0);
             ui.label(&self.status);
             ui.separator();
 
@@ -84,6 +225,63 @@ impl eframe::App for ScanApp {
                     egui::Label::new(egui::RichText::new(&self.summary).monospace())
                         .selectable(true),
                 );
+
+                if let (Some(catalog), Some(scan)) = (&self.catalog, &self.scan) {
+                    ui.add_space(8.0);
+                    ui.strong("Выбор действий (вручную):");
+                    for action in &catalog.actions {
+                        let scan_item = scan.actions.iter().find(|s| s.action_id == action.id);
+                        let applicable = scan_item.is_some_and(|s| s.applicable);
+                        let mut checked = self.selected.contains(&action.id);
+                        let label = format!("{} ({})", action.title, action.id);
+                        if ui
+                            .add_enabled(applicable, egui::Checkbox::new(&mut checked, label))
+                            .changed()
+                        {
+                            if checked {
+                                self.selected.insert(action.id.clone());
+                            } else {
+                                self.selected.remove(&action.id);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(plan) = &self.plan {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.strong("Подтверждение плана:");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(format_plan_human(plan)).monospace())
+                            .selectable(true),
+                    );
+                    ui.checkbox(&mut self.plan_confirmed, "Подтверждаю выполнение плана");
+                    let has_irrev = !irreversible_items(plan).is_empty();
+                    if has_irrev {
+                        ui.checkbox(
+                            &mut self.irreversible_confirmed,
+                            "Подтверждаю выполнение всех необратимых операций",
+                        );
+                    }
+                    let can_apply =
+                        self.plan_confirmed && (!has_irrev || self.irreversible_confirmed);
+                    if ui
+                        .add_enabled(can_apply, egui::Button::new("Применить план"))
+                        .clicked()
+                    {
+                        self.execute_plan();
+                    }
+                }
+
+                if !self.log_text.is_empty() {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.strong("Журнал последнего действия:");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.log_text).monospace())
+                            .selectable(true),
+                    );
+                }
             });
         });
     }
