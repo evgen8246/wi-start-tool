@@ -15,19 +15,29 @@ use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
 
 pub fn run() -> Result<(), String> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("wi-start-tool (v1)")
-            .with_inner_size([720.0, 520.0]),
-        ..Default::default()
+    let run_with = |renderer: eframe::Renderer| {
+        let options = eframe::NativeOptions {
+            renderer,
+            viewport: egui::ViewportBuilder::default()
+                .with_title("wi-start-tool (v1)")
+                .with_inner_size([720.0, 520.0]),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "wi-start-tool",
+            options,
+            Box::new(|_cc| Ok(Box::new(AppState::new()))),
+        )
     };
 
-    eframe::run_native(
-        "wi-start-tool",
-        options,
-        Box::new(|_cc| Ok(Box::new(AppState::new()))),
-    )
-    .map_err(|e| format!("failed to launch GUI: {e}"))
+    if let Err(wgpu_err) = run_with(eframe::Renderer::Wgpu) {
+        if let Err(glow_err) = run_with(eframe::Renderer::Glow) {
+            return Err(format!(
+                "failed to launch GUI (wgpu: {wgpu_err}; glow fallback: {glow_err})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct AppState {
