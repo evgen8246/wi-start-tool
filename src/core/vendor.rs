@@ -143,6 +143,15 @@ pub fn detect_driver_vendor(name: &str) -> Option<DriverVendor> {
     }
 }
 
+pub fn detect_device_vendor(
+    installed_provider: Option<&str>,
+    manufacturer: &str,
+) -> Option<DriverVendor> {
+    installed_provider
+        .and_then(detect_driver_vendor)
+        .or_else(|| detect_driver_vendor(manufacturer))
+}
+
 pub fn official_support_page(vendor: DriverVendor) -> &'static VendorSupportPage {
     VENDOR_SUPPORT_PAGES
         .iter()
@@ -161,6 +170,14 @@ mod tests {
         assert_eq!(detect_driver_vendor("Intel(R)"), Some(DriverVendor::Intel));
         assert_eq!(detect_driver_vendor("Realtek Semiconductor"), Some(DriverVendor::Realtek));
         assert_eq!(detect_driver_vendor("Unknown OEM"), None);
+        assert_eq!(
+            detect_device_vendor(Some("Microsoft"), "Advanced Micro Devices, Inc."),
+            Some(DriverVendor::Amd)
+        );
+        assert_eq!(
+            detect_device_vendor(Some("NVIDIA Corporation"), "Microsoft"),
+            Some(DriverVendor::Nvidia)
+        );
         assert!(VENDOR_SUPPORT_PAGES.iter().all(|page| page.url.starts_with("https://")));
     }
 

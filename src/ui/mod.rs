@@ -11,7 +11,8 @@ use crate::core::{
     expected_vendor_signer, irreversible_items, reboot_behavior_label, rollback_log, run_scan,
     update_contains_firmware,
     Action, ActionCategory, Catalog, Confirmations, DriverLog, DriverPlan, DriverQueueStorage, DriverUpdate,
-    detect_driver_vendor, official_support_page, DriverPackageDescriptor, DriverQueueProgress,
+    detect_device_vendor, detect_driver_vendor, official_support_page, DriverPackageDescriptor,
+    DriverQueueProgress,
     DriverVendor, HardwareReport, InstallerRequest,
     Plan, RunLog, RunStorage, ScanResult, SystemProbe,
     UpdateIdentity, WuaSearchResult,
@@ -556,12 +557,12 @@ impl AppState {
             self.status = "Выбранное устройство больше не найдено.".into();
             return;
         };
-        let Some(vendor) = detect_driver_vendor(
+        let Some(vendor) = detect_device_vendor(
             target
                 .installed_driver
                 .as_ref()
-                .map(|driver| driver.provider.as_str())
-                .unwrap_or(&target.manufacturer),
+                .map(|driver| driver.provider.as_str()),
+            &target.manufacturer,
         ) else {
             self.status = "Для ручного пакета нужен однозначно распознанный AMD, NVIDIA, Intel или Realtek.".into();
             return;
