@@ -34,30 +34,28 @@ impl SystemProbe for WindowsProbe {
 #[cfg(windows)]
 impl StateBackend for WindowsProbe {
     fn read_state(&self, action: &Action) -> Result<RegSnapshot, String> {
-        match action.handler.as_str() {
-            "hkcu_advertising_id" => win32::read_advertising_id(),
-            other => Err(format!("unsupported handler '{other}'")),
-        }
+        let spec = win32::find_spec(&action.handler)?;
+        win32::read_dword_at(spec.hive, spec.subkey, spec.value_name)
     }
 
     fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String> {
-        match action.handler.as_str() {
-            "hkcu_advertising_id" => {
-                win32::write_advertising_id(&RegSnapshot::Dword { value: 0 })?;
-                win32::read_advertising_id()
-            }
-            other => Err(format!("unsupported handler '{other}'")),
-        }
+        let spec = win32::find_spec(&action.handler)?;
+        let target = RegSnapshot::Dword {
+            value: spec.apply_value,
+        };
+        win32::write_dword_at(spec.hive, spec.subkey, spec.value_name, &target)?;
+        win32::read_dword_at(spec.hive, spec.subkey, spec.value_name)
     }
 
     fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String> {
-        match action.handler.as_str() {
-            "hkcu_advertising_id" => {
-                win32::write_advertising_id(target)?;
-                win32::read_advertising_id()
-            }
-            other => Err(format!("unsupported handler '{other}'")),
-        }
+        let spec = win32::find_spec(&action.handler)?;
+        win32::write_dword_at(spec.hive, spec.subkey, spec.value_name, target)?;
+        win32::read_dword_at(spec.hive, spec.subkey, spec.value_name)
+    }
+
+    fn check_policy_conflict(&self, action: &Action) -> Result<Option<String>, String> {
+        let spec = win32::find_spec(&action.handler)?;
+        win32::check_policies(spec.policies)
     }
 }
 
@@ -103,8 +101,228 @@ mod win32 {
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    const ADV_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo");
-    const ADV_VAL: PCWSTR = w!("Enabled");
+    #[derive(Clone, Copy)]
+    pub enum Hive {
+        Hkcu,
+        Hklm,
+    }
+
+    impl Hive {
+        fn root(self) -> HKEY {
+            match self {
+                Hive::Hkcu => HKEY_CURRENT_USER,
+                Hive::Hklm => HKEY_LOCAL_MACHINE,
+            }
+        }
+        fn label(self) -> &'static str {
+            match self {
+                Hive::Hkcu => "HKCU",
+                Hive::Hklm => "HKLM",
+            }
+        }
+    }
+
+    pub struct PolicySpec {
+        pub hive: Hive,
+        pub subkey: &'static str,
+        pub value_name: &'static str,
+    }
+
+    pub struct RegSpec {
+        pub handler: &'static str,
+        pub hive: Hive,
+        pub subkey: &'static str,
+        pub value_name: &'static str,
+        pub apply_value: u32,
+        pub policies: &'static [PolicySpec],
+    }
+
+    const POL_TELEMETRY: &[PolicySpec] = &[
+        PolicySpec {
+            hive: Hive::Hklm,
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            value_name: "AllowTelemetry",
+        },
+        PolicySpec {
+            hive: Hive::Hkcu,
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            value_name: "AllowTelemetry",
+        },
+    ];
+    const POL_FEEDBACK: &[PolicySpec] = &[PolicySpec {
+        hive: Hive::Hklm,
+        subkey: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        value_name: "DoNotShowFeedbackNotifications",
+    }];
+    const POL_TAILORED: &[PolicySpec] = &[PolicySpec {
+        hive: Hive::Hklm,
+        subkey: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+        value_name: "DisableTailoredExperiencesWithDiagnosticData",
+    }];
+    const POL_ADV_ID: &[PolicySpec] = &[PolicySpec {
+        hive: Hive::Hklm,
+        subkey: r"SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo",
+        value_name: "DisabledByGroupPolicy",
+    }];
+    const POL_SOFT_LANDING: &[PolicySpec] = &[PolicySpec {
+        hive: Hive::Hklm,
+        subkey: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+        value_name: "DisableSoftLanding",
+    }];
+    const POL_CONSUMER: &[PolicySpec] = &[PolicySpec {
+        hive: Hive::Hklm,
+        subkey: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+        value_name: "DisableWindowsConsumerFeatures",
+    }];
+    const POL_SEARCH_HIGHLIGHTS: &[PolicySpec] = &[PolicySpec {
+        hive: Hive::Hklm,
+        subkey: r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+        value_name: "EnableDynamicContentInWSB",
+    }];
+
+    const PRIVACY_SPECS: &[RegSpec] = &[
+        RegSpec {
+            handler: "hklm_allow_telemetry",
+            hive: Hive::Hklm,
+            subkey: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection",
+            value_name: "AllowTelemetry",
+            apply_value: 1,
+            policies: POL_TELEMETRY,
+        },
+        RegSpec {
+            handler: "hkcu_feedback_frequency",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Siuf\Rules",
+            value_name: "NumberOfSIUFInPeriod",
+            apply_value: 0,
+            policies: POL_FEEDBACK,
+        },
+        RegSpec {
+            handler: "hkcu_tailored_experiences",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Privacy",
+            value_name: "TailoredExperiencesWithDiagnosticDataEnabled",
+            apply_value: 0,
+            policies: POL_TAILORED,
+        },
+        RegSpec {
+            handler: "hkcu_advertising_id",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
+            value_name: "Enabled",
+            apply_value: 0,
+            policies: POL_ADV_ID,
+        },
+        RegSpec {
+            handler: "hkcu_tips_suggestions",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "SubscribedContent-338389Enabled",
+            apply_value: 0,
+            policies: POL_SOFT_LANDING,
+        },
+        RegSpec {
+            handler: "hkcu_scoobe_engagement",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement",
+            value_name: "ScoobeSystemSettingEnabled",
+            apply_value: 0,
+            policies: &[],
+        },
+        RegSpec {
+            handler: "hkcu_silent_installed_apps",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "SilentInstalledAppsEnabled",
+            apply_value: 0,
+            policies: POL_CONSUMER,
+        },
+        RegSpec {
+            handler: "hkcu_soft_landing",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "SoftLandingEnabled",
+            apply_value: 0,
+            policies: POL_SOFT_LANDING,
+        },
+        RegSpec {
+            handler: "hkcu_start_recommendations",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            value_name: "Start_IrisRecommendations",
+            apply_value: 0,
+            policies: &[],
+        },
+        RegSpec {
+            handler: "hkcu_settings_content",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "SubscribedContent-338393Enabled",
+            apply_value: 0,
+            policies: POL_CONSUMER,
+        },
+        RegSpec {
+            handler: "hkcu_search_highlights",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+            value_name: "IsDynamicSearchBoxEnabled",
+            apply_value: 0,
+            policies: POL_SEARCH_HIGHLIGHTS,
+        },
+        RegSpec {
+            handler: "hkcu_search_store_suggestions",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+            value_name: "IsStoreSuggestionsEnabled",
+            apply_value: 0,
+            policies: &[],
+        },
+        RegSpec {
+            handler: "hklm_activity_history",
+            hive: Hive::Hklm,
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\System",
+            value_name: "PublishUserActivities",
+            apply_value: 0,
+            policies: &[],
+        },
+        RegSpec {
+            handler: "hkcu_app_launch_tracking",
+            hive: Hive::Hkcu,
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            value_name: "Start_TrackProgs",
+            apply_value: 0,
+            policies: &[],
+        },
+    ];
+
+    pub fn find_spec(handler: &str) -> Result<&'static RegSpec, String> {
+        PRIVACY_SPECS
+            .iter()
+            .find(|s| s.handler == handler)
+            .ok_or_else(|| format!("unsupported handler '{handler}'"))
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn check_policies(policies: &[PolicySpec]) -> Result<Option<String>, String> {
+        for pol in policies {
+            match read_dword_at(pol.hive, pol.subkey, pol.value_name) {
+                Ok(RegSnapshot::Dword { value }) => {
+                    return Ok(Some(format!(
+                        "{}\\{} [{}]={value}",
+                        pol.hive.label(),
+                        pol.subkey,
+                        pol.value_name
+                    )));
+                }
+                Ok(RegSnapshot::Absent) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
 
     pub struct CurrentVersion {
         pub edition_id: String,
@@ -131,14 +349,28 @@ mod win32 {
         }
     }
 
-    pub fn read_advertising_id() -> Result<RegSnapshot, String> {
+    pub fn read_dword_at(hive: Hive, subkey: &str, value_name: &str) -> Result<RegSnapshot, String> {
+        let subkey_w = to_wide(subkey);
+        let value_w = to_wide(value_name);
         let mut key = HKEY::default();
-        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, ADV_KEY, Some(0), KEY_READ, &mut key) };
+        let status = unsafe {
+            RegOpenKeyExW(
+                hive.root(),
+                PCWSTR(subkey_w.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut key,
+            )
+        };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(RegSnapshot::Absent);
         }
         if status != ERROR_SUCCESS {
-            return Err(format!("RegOpenKeyExW(AdvertisingInfo) failed: {}", status.0));
+            return Err(format!(
+                "RegOpenKeyExW({}\\{subkey}) failed: {}",
+                hive.label(),
+                status.0
+            ));
         }
         let _guard = KeyGuard(key);
 
@@ -148,7 +380,7 @@ mod win32 {
         let status = unsafe {
             RegQueryValueExW(
                 key,
-                ADV_VAL,
+                PCWSTR(value_w.as_ptr()),
                 None,
                 Some(&mut val_type),
                 Some(buf.as_mut_ptr()),
@@ -159,19 +391,29 @@ mod win32 {
             return Ok(RegSnapshot::Absent);
         }
         if status != ERROR_SUCCESS || val_type != REG_DWORD || size != 4 {
-            return Err(format!("RegQueryValueExW(Enabled) failed: {}", status.0));
+            return Err(format!(
+                "RegQueryValueExW({value_name}) failed: {}",
+                status.0
+            ));
         }
         Ok(RegSnapshot::Dword {
             value: u32::from_le_bytes(buf),
         })
     }
 
-    pub fn write_advertising_id(target: &RegSnapshot) -> Result<(), String> {
+    pub fn write_dword_at(
+        hive: Hive,
+        subkey: &str,
+        value_name: &str,
+        target: &RegSnapshot,
+    ) -> Result<(), String> {
+        let subkey_w = to_wide(subkey);
+        let value_w = to_wide(value_name);
         let mut key = HKEY::default();
         let status = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                ADV_KEY,
+                hive.root(),
+                PCWSTR(subkey_w.as_ptr()),
                 Some(0),
                 None,
                 REG_OPTION_NON_VOLATILE,
@@ -182,23 +424,34 @@ mod win32 {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(format!("RegCreateKeyExW(AdvertisingInfo) failed: {}", status.0));
+            return Err(format!(
+                "RegCreateKeyExW({}\\{subkey}) failed: {}",
+                hive.label(),
+                status.0
+            ));
         }
         let _guard = KeyGuard(key);
 
         match target {
             RegSnapshot::Absent => {
-                let status = unsafe { RegDeleteValueW(key, ADV_VAL) };
+                let status = unsafe { RegDeleteValueW(key, PCWSTR(value_w.as_ptr())) };
                 if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-                    return Err(format!("RegDeleteValueW(Enabled) failed: {}", status.0));
+                    return Err(format!(
+                        "RegDeleteValueW({value_name}) failed: {}",
+                        status.0
+                    ));
                 }
             }
             RegSnapshot::Dword { value } => {
                 let bytes = value.to_le_bytes();
-                let status =
-                    unsafe { RegSetValueExW(key, ADV_VAL, Some(0), REG_DWORD, Some(&bytes)) };
+                let status = unsafe {
+                    RegSetValueExW(key, PCWSTR(value_w.as_ptr()), Some(0), REG_DWORD, Some(&bytes))
+                };
                 if status != ERROR_SUCCESS {
-                    return Err(format!("RegSetValueExW(Enabled) failed: {}", status.0));
+                    return Err(format!(
+                        "RegSetValueExW({value_name}) failed: {}",
+                        status.0
+                    ));
                 }
             }
         }

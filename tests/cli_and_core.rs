@@ -17,6 +17,7 @@ use wi_start_tool::storage::{load_embedded_catalog, parse_catalog, FileStorage};
 struct MockBackend {
     system: Rc<RefCell<SystemInfo>>,
     values: Rc<RefCell<HashMap<String, RegSnapshot>>>,
+    conflicts: Rc<RefCell<HashMap<String, String>>>,
     apply_target: RegSnapshot,
 }
 
@@ -27,8 +28,15 @@ impl MockBackend {
         Self {
             system: Rc::new(RefCell::new(system)),
             values: Rc::new(RefCell::new(map)),
+            conflicts: Rc::new(RefCell::new(HashMap::new())),
             apply_target: RegSnapshot::Dword { value: 0 },
         }
+    }
+
+    fn set_conflict(&self, id: &str, reason: &str) {
+        self.conflicts
+            .borrow_mut()
+            .insert(id.to_string(), reason.to_string());
     }
 
     fn get(&self, id: &str) -> RegSnapshot {
@@ -63,6 +71,10 @@ impl StateBackend for MockBackend {
     fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String> {
         self.set(&action.id, target.clone());
         Ok(self.get(&action.id))
+    }
+
+    fn check_policy_conflict(&self, action: &Action) -> Result<Option<String>, String> {
+        Ok(self.conflicts.borrow().get(&action.id).cloned())
     }
 }
 
@@ -240,7 +252,12 @@ fn full_cycle_scan_plan_apply_rollback_and_absent_restore() {
 #[test]
 fn confirmation_refusal_and_irreversible_gate_block_execution() {
     let mut catalog = sample_catalog();
-    catalog.actions[0].reversibility = Reversibility::Irreversible;
+    catalog
+        .actions
+        .iter_mut()
+        .find(|a| a.id == "privacy-advertising-id")
+        .unwrap()
+        .reversibility = Reversibility::Irreversible;
     let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
     let storage = MemoryStorage::new(None);
     let plan = build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
@@ -457,4 +474,44 @@ fn cli_parsing_and_non_interactive_guards() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn privacy_catalog_has_all_14_settings_and_handles_policy_conflicts() {
+    let catalog = sample_catalog();
+    assert_eq!(catalog.actions.len(), 14);
+    assert!(catalog.actions.iter().all(|a| a.reversibility == Reversibility::Reversible));
+
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
+    let storage = MemoryStorage::new(None);
+    let plan = build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
+
+    // Policy appears after plan was built -> apply must skip with policy conflict.
+    backend.set_conflict(
+        "privacy-advertising-id",
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo [DisabledByGroupPolicy]=1",
+    );
+    let scan = run_scan(&backend, &catalog).unwrap();
+    let adv = scan
+        .actions
+        .iter()
+        .find(|s| s.action_id == "privacy-advertising-id")
+        .unwrap();
+    assert!(!adv.applicable);
+    assert!(adv.skip_reason.as_deref().unwrap().contains("policy conflict"));
+
+    let log = apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(log.operations[0].status, OperationStatus::Skipped);
+    assert!(log.operations[0].reason.as_deref().unwrap().contains("policy conflict"));
+    assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
 }

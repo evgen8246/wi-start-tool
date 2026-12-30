@@ -15,6 +15,9 @@ pub trait StateBackend: SystemProbe {
     fn read_state(&self, action: &Action) -> Result<RegSnapshot, String>;
     fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String>;
     fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String>;
+    fn check_policy_conflict(&self, _action: &Action) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 pub trait RunStorage {
@@ -81,6 +84,27 @@ pub fn run_scan(backend: &dyn StateBackend, catalog: &Catalog) -> Result<ScanRes
                     skip_reason: Some(format!("unknown handler '{}'", action.handler)),
                     estimated_bytes: None,
                 };
+            }
+            match backend.check_policy_conflict(action) {
+                Ok(Some(reason)) => {
+                    return ActionScan {
+                        action_id: action.id.clone(),
+                        applicable: false,
+                        current_state: "managed by policy".to_string(),
+                        skip_reason: Some(format!("policy conflict: {reason}")),
+                        estimated_bytes: None,
+                    };
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return ActionScan {
+                        action_id: action.id.clone(),
+                        applicable: false,
+                        current_state: "error".to_string(),
+                        skip_reason: Some(format!("policy check failed: {err}")),
+                        estimated_bytes: None,
+                    };
+                }
             }
             match backend.read_state(action) {
                 Ok(snapshot) => ActionScan {
@@ -251,6 +275,19 @@ pub fn apply_plan(
 
     for item in &plan.items {
         let action = actions[item.action_id.as_str()];
+        if let Ok(Some(reason)) = backend.check_policy_conflict(action) {
+            log.operations.push(OperationResult {
+                action_id: item.action_id.clone(),
+                status: OperationStatus::Skipped,
+                reason: Some(format!("policy conflict: {reason}")),
+                exit_code: None,
+                reboot_required: false,
+                previous_value: None,
+                verified_state: Some("managed by policy".to_string()),
+            });
+            storage.save_log(&log)?;
+            continue;
+        }
         let current = match backend.read_state(action) {
             Ok(s) => s,
             Err(e) => {

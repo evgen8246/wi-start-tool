@@ -145,7 +145,23 @@ impl RegSnapshot {
 }
 
 pub fn is_known_handler(handler: &str) -> bool {
-    matches!(handler, "hkcu_advertising_id")
+    matches!(
+        handler,
+        "hklm_allow_telemetry"
+            | "hkcu_feedback_frequency"
+            | "hkcu_tailored_experiences"
+            | "hkcu_advertising_id"
+            | "hkcu_tips_suggestions"
+            | "hkcu_scoobe_engagement"
+            | "hkcu_silent_installed_apps"
+            | "hkcu_soft_landing"
+            | "hkcu_start_recommendations"
+            | "hkcu_settings_content"
+            | "hkcu_search_highlights"
+            | "hkcu_search_store_suggestions"
+            | "hklm_activity_history"
+            | "hkcu_app_launch_tracking"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,6 +3,39 @@
   "catalog_version": 1,
   "actions": [
     {
+      "id": "privacy-diagnostics",
+      "version": 1,
+      "title": "Set diagnostic data to Required (Pro minimum)",
+      "category": "privacy",
+      "scope": "machine",
+      "requires_admin": true,
+      "impact": "Disables optional diagnostic data by setting AllowTelemetry=1 (minimum supported on Windows 11 Pro).",
+      "reversibility": "reversible",
+      "handler": "hklm_allow_telemetry"
+    },
+    {
+      "id": "privacy-feedback-frequency",
+      "version": 1,
+      "title": "Disable Windows feedback prompts",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Sets NumberOfSIUFInPeriod=0 to stop feedback prompt popups.",
+      "reversibility": "reversible",
+      "handler": "hkcu_feedback_frequency"
+    },
+    {
+      "id": "privacy-tailored-experiences",
+      "version": 1,
+      "title": "Disable tailored experiences",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Stops personalized tips, ads, and recommendations based on diagnostic data.",
+      "reversibility": "reversible",
+      "handler": "hkcu_tailored_experiences"
+    },
+    {
       "id": "privacy-advertising-id",
       "version": 1,
       "title": "Disable Advertising ID",
@@ -12,6 +45,116 @@
       "impact": "Disables personalized ads via Windows Advertising ID for the current user.",
       "reversibility": "reversible",
       "handler": "hkcu_advertising_id"
+    },
+    {
+      "id": "notifications-tips-suggestions",
+      "version": 1,
+      "title": "Disable tips and suggestions",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Turns off Windows tips and suggestions (SubscribedContent-338389Enabled=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_tips_suggestions"
+    },
+    {
+      "id": "notifications-system-setting-engagement",
+      "version": 1,
+      "title": "Disable finish-setting-up prompts",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Disables SCOOBE 'finish setting up this device' prompts (ScoobeSystemSettingEnabled=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_scoobe_engagement"
+    },
+    {
+      "id": "privacy-silent-installed-apps",
+      "version": 1,
+      "title": "Disable silent app installation",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Prevents suggested apps from installing silently (SilentInstalledAppsEnabled=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_silent_installed_apps"
+    },
+    {
+      "id": "privacy-soft-landing",
+      "version": 1,
+      "title": "Disable soft landing suggestions",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Disables soft landing tips and suggestions (SoftLandingEnabled=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_soft_landing"
+    },
+    {
+      "id": "start-menu-recommendations",
+      "version": 1,
+      "title": "Hide Start menu recommendations",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Hides tips, shortcuts, and new app recommendations in Start menu (Start_IrisRecommendations=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_start_recommendations"
+    },
+    {
+      "id": "privacy-settings-content",
+      "version": 1,
+      "title": "Hide suggested content in Settings",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Hides suggested content in the Settings app (SubscribedContent-338393Enabled=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_settings_content"
+    },
+    {
+      "id": "privacy-search-highlights",
+      "version": 1,
+      "title": "Hide Search highlights",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Hides dynamic search highlights in Windows Search (IsDynamicSearchBoxEnabled=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_search_highlights"
+    },
+    {
+      "id": "privacy-search-store-suggestions",
+      "version": 1,
+      "title": "Hide Store suggestions in Search",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Hides Microsoft Store suggestions in Windows Search (IsStoreSuggestionsEnabled=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_search_store_suggestions"
+    },
+    {
+      "id": "privacy-activity-history",
+      "version": 1,
+      "title": "Disable Activity History publishing",
+      "category": "privacy",
+      "scope": "machine",
+      "requires_admin": true,
+      "impact": "Sets PublishUserActivities=0 policy to stop publishing activity history.",
+      "reversibility": "reversible",
+      "handler": "hklm_activity_history"
+    },
+    {
+      "id": "privacy-app-launch-tracking",
+      "version": 1,
+      "title": "Disable app launch tracking",
+      "category": "privacy",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Stops tracking app launches for Start and Search results (Start_TrackProgs=0).",
+      "reversibility": "reversible",
+      "handler": "hkcu_app_launch_tracking"
     }
   ]
 }
