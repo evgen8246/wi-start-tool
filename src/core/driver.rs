@@ -148,8 +148,16 @@ pub struct DriverInstallOutcome {
     pub after: Vec<HardwareDevice>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePointEvidence {
+    pub sequence: u32,
+    pub description: String,
+}
+
 pub trait DriverQueueBackend {
     fn current_context(&self) -> Result<DriverExecutionContext, String>;
+    fn verify_source(&self, candidate: &DriverUpdate, source: &DriverSource) -> Result<(), String>;
+    fn create_restore_point(&self, description: &str) -> Result<RestorePointEvidence, String>;
     fn install(
         &self,
         candidate: &DriverUpdate,
@@ -175,6 +183,9 @@ pub fn apply_driver_plan(
     let _lock = storage.acquire_driver_lock()?;
     let context = backend.current_context()?;
     validate_driver_plan(plan, &context.system, &context.inventory, &context.search)?;
+    if !context.system.is_elevated {
+        return Err("driver installation requires an elevated administrator session".to_string());
+    }
     storage.save_driver_plan(plan)?;
     let mut log = DriverLog {
         schema_version: DRIVER_LOG_SCHEMA_VERSION,
@@ -205,7 +216,53 @@ pub fn apply_driver_plan(
             .collect(),
     };
     storage.save_driver_log(&log)?;
-    for (index, item) in plan.items.iter().enumerate() {
+
+    let mut source_errors = Vec::with_capacity(plan.items.len());
+    for item in &plan.items {
+        source_errors.push(backend.verify_source(&item.candidate, &item.source).err());
+    }
+    let mut ready_items = Vec::new();
+    for (index, error) in source_errors.into_iter().enumerate() {
+        if let Some(error) = error {
+            log.operations[index].status = DriverOperationStatus::Skipped;
+            log.operations[index].reason = Some(format!("source verification failed: {error}"));
+        } else {
+            ready_items.push(index);
+        }
+    }
+    if ready_items.is_empty() {
+        log.finished_at_unix = Some(unix_now());
+        storage.save_driver_log(&log)?;
+        return Ok((log, false));
+    }
+    let description = format!("wi-start-tool driver plan {}", plan.plan_id);
+    let restore_point = match backend.create_restore_point(&description) {
+        Ok(point) => point,
+        Err(error) => {
+            let reason = format!("restore point could not be verified: {error}");
+            for index in ready_items {
+                log.operations[index].status = DriverOperationStatus::Skipped;
+                log.operations[index].reason = Some(reason.clone());
+            }
+            log.finished_at_unix = Some(unix_now());
+            storage.save_driver_log(&log)?;
+            return Err(format!("driver queue blocked because the {reason}"));
+        }
+    };
+    if restore_point.sequence == 0 || restore_point.description != description {
+        for index in ready_items {
+            log.operations[index].status = DriverOperationStatus::Skipped;
+            log.operations[index].reason =
+                Some("restore point was not uniquely verified".to_string());
+        }
+        log.finished_at_unix = Some(unix_now());
+        storage.save_driver_log(&log)?;
+        return Err("driver queue blocked because the restore point was not uniquely verified".into());
+    }
+    log.restore_point_sequence = Some(restore_point.sequence);
+    storage.save_driver_log(&log)?;
+    for index in ready_items {
+        let item = &plan.items[index];
         let operation = &mut log.operations[index];
         match backend.install(&item.candidate, &item.targets) {
             Ok(outcome) => {
@@ -930,11 +987,24 @@ mod tests {
         context: RefCell<DriverExecutionContext>,
         outcomes: RefCell<Vec<Result<DriverInstallOutcome, String>>>,
         install_calls: RefCell<usize>,
+        restore_calls: RefCell<usize>,
+        source_error: bool,
+        restore_error: bool,
     }
 
     impl DriverQueueBackend for MockQueueBackend {
         fn current_context(&self) -> Result<DriverExecutionContext, String> {
             Ok(self.context.borrow().clone())
+        }
+
+        fn verify_source(&self, _candidate: &DriverUpdate, _source: &DriverSource) -> Result<(), String> {
+            if self.source_error { Err("untrusted source".into()) } else { Ok(()) }
+        }
+
+        fn create_restore_point(&self, description: &str) -> Result<RestorePointEvidence, String> {
+            *self.restore_calls.borrow_mut() += 1;
+            if self.restore_error { return Err("System Restore is disabled".into()); }
+            Ok(RestorePointEvidence { sequence: 42, description: description.into() })
         }
 
         fn install(
@@ -1000,7 +1070,8 @@ mod tests {
     }
 
     fn two_target_plan() -> (DriverPlan, DriverExecutionContext) {
-        let system = system_info();
+        let mut system = system_info();
+        system.is_elevated = true;
         let first = hardware_device("PCI\\GPU\\A", "PCI\\VEN_1002&DEV_1234");
         let second = hardware_device("PCI\\GPU\\B", "PCI\\VEN_1002&DEV_1234");
         let search = search_with(vec![
@@ -1048,6 +1119,9 @@ mod tests {
             context: RefCell::new(context.clone()),
             outcomes: RefCell::new(Vec::new()),
             install_calls: RefCell::new(0),
+            restore_calls: RefCell::new(0),
+            source_error: false,
+            restore_error: false,
         };
         let storage = mock_queue_storage(None);
         assert!(apply_driver_plan(&backend, &storage, &plan, false).is_err());
@@ -1072,6 +1146,9 @@ mod tests {
                 Ok(mock_install_outcome(true, true)),
             ]),
             install_calls: RefCell::new(0),
+            restore_calls: RefCell::new(0),
+            source_error: false,
+            restore_error: false,
         };
         let storage = mock_queue_storage(None);
         let (log, reboot) = apply_driver_plan(&backend, &storage, &plan, true).unwrap();
@@ -1091,11 +1168,66 @@ mod tests {
             context: RefCell::new(context),
             outcomes: RefCell::new(Vec::new()),
             install_calls: RefCell::new(0),
+            restore_calls: RefCell::new(0),
+            source_error: false,
+            restore_error: false,
         };
-        let storage = mock_queue_storage(Some(2));
+        let storage = mock_queue_storage(Some(3));
         assert!(apply_driver_plan(&backend, &storage, &plan, true).is_err());
         assert_eq!(*backend.install_calls.borrow(), 1);
         assert!(!*storage.locked.borrow());
+    }
+
+    #[test]
+    fn driver_queue_blocks_without_admin_or_verified_restore_point() {
+        let (plan, mut context) = two_target_plan();
+        let backend = MockQueueBackend {
+            context: RefCell::new(context.clone()),
+            outcomes: RefCell::new(Vec::new()),
+            install_calls: RefCell::new(0),
+            restore_calls: RefCell::new(0),
+            source_error: false,
+            restore_error: true,
+        };
+        let storage = mock_queue_storage(None);
+        context.system.is_elevated = false;
+        *backend.context.borrow_mut() = context;
+        assert!(apply_driver_plan(&backend, &storage, &plan, true)
+            .unwrap_err()
+            .contains("administrator"));
+        assert_eq!(*backend.restore_calls.borrow(), 0);
+        assert_eq!(*backend.install_calls.borrow(), 0);
+
+        *backend.context.borrow_mut() = two_target_plan().1;
+        assert!(apply_driver_plan(&backend, &storage, &plan, true)
+            .unwrap_err()
+            .contains("restore point"));
+        assert_eq!(*backend.restore_calls.borrow(), 1);
+        assert_eq!(*backend.install_calls.borrow(), 0);
+        let last_log = storage.saved_logs.borrow().last().unwrap().clone();
+        assert!(last_log.operations.iter().all(|op| {
+            op.status == DriverOperationStatus::Skipped
+                && op.reason.as_deref().unwrap_or_default().contains("restore point")
+        }));
+    }
+
+    #[test]
+    fn driver_queue_skips_untrusted_source_and_runs_only_verified_items() {
+        let (plan, context) = two_target_plan();
+        let backend = MockQueueBackend {
+            context: RefCell::new(context),
+            outcomes: RefCell::new(Vec::new()),
+            install_calls: RefCell::new(0),
+            restore_calls: RefCell::new(0),
+            source_error: true,
+            restore_error: false,
+        };
+        let storage = mock_queue_storage(None);
+        let (log, _) = apply_driver_plan(&backend, &storage, &plan, true).unwrap();
+        assert_eq!(*backend.install_calls.borrow(), 0);
+        assert_eq!(*backend.restore_calls.borrow(), 0);
+        assert!(log.operations.iter().all(|op| op.status == DriverOperationStatus::Skipped));
+        assert!(log.operations[0].reason.as_deref().unwrap().contains("source verification failed"));
     }
 
     #[test]
