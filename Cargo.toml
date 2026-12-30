@@ -1,0 +1,19 @@
+[package]
+name = "wi-start-tool"
+version = "0.1.0"
+edition = "2021"
+description = "Personal Windows 11 Pro x64 26H2 maintenance utility"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
