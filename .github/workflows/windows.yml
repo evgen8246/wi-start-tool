@@ -26,6 +26,30 @@ jobs:
       - name: Build portable EXE
         run: cargo build --locked --release
 
+      - name: Inspect portable EXE
+        shell: pwsh
+        run: |
+          $exe = "target/$env:CARGO_BUILD_TARGET/release/wi-start-tool.exe"
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing portable EXE: $exe" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe is unavailable on the Windows runner' }
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio installation was not found' }
+          $msvcRoot = Join-Path $vs 'VC\Tools\MSVC'
+          $toolset = Get-ChildItem -LiteralPath $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $toolset) { throw 'MSVC toolset was not found' }
+          $dumpbin = Join-Path $toolset.FullName 'bin\Hostx64\x64\dumpbin.exe'
+          if (-not (Test-Path -LiteralPath $dumpbin)) { throw 'dumpbin.exe was not found' }
+          Write-Host 'Native dependencies:'
+          & $dumpbin /dependents $exe
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin dependency inspection failed' }
+          $file = Get-Item -LiteralPath $exe
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          "Portable EXE size: $($file.Length) bytes"
+          "Portable EXE SHA-256: $hash"
+          "size_bytes=$($file.Length)" >> $env:GITHUB_STEP_SUMMARY
+          "sha256=$hash" >> $env:GITHUB_STEP_SUMMARY
+
       - name: Run Rust tests
         run: cargo test --locked --release
 
@@ -47,3 +71,11 @@ jobs:
           if (-not $hardware.schema_version -or $null -eq $hardware.devices) {
             throw 'Missing PnP device inventory'
           }
+
+      - name: Upload portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: wi-start-tool-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/wi-start-tool.exe
+          if-no-files-found: error
+          retention-days: 30
