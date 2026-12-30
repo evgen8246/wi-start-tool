@@ -7,9 +7,11 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use crate::core::{
     apply_installer_plan, apply_plan, build_installer_plan, build_plan,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
-    irreversible_items, rollback_log, run_scan, update_contains_firmware, Action, ActionCategory,
-    Catalog, Confirmations, DriverUpdate, HardwareReport, InstallerRequest, Plan, RunLog,
-    RunStorage, ScanResult, WuaSearchResult,
+    build_driver_plan, irreversible_items, reboot_behavior_label, rollback_log, run_scan,
+    update_contains_firmware,
+    Action, ActionCategory, Catalog, Confirmations, DriverPlan, DriverQueueStorage, DriverUpdate,
+    HardwareReport, InstallerRequest, Plan, RunLog, RunStorage, ScanResult, SystemProbe,
+    UpdateIdentity, WuaSearchResult,
 };
 use crate::platform::windows::hardware::probe_hardware;
 use crate::platform::windows::installer::{
@@ -170,6 +172,9 @@ struct AppState {
     driver_search_error: Option<String>,
     driver_search_receiver: Option<Receiver<Result<WuaSearchResult, String>>>,
     driver_search_in_progress: bool,
+    selected_driver_updates: Vec<(String, u32)>,
+    driver_plan: Option<DriverPlan>,
+    driver_plan_confirmed: bool,
     status: String,
 }
 
@@ -208,6 +213,9 @@ impl AppState {
             driver_search_error: None,
             driver_search_receiver: None,
             driver_search_in_progress: false,
+            selected_driver_updates: Vec::new(),
+            driver_plan: None,
+            driver_plan_confirmed: false,
             status: String::new(),
         };
         app.refresh();
@@ -395,6 +403,8 @@ impl AppState {
                 self.hardware_json = serde_json::to_string_pretty(&report).ok();
                 self.hardware = Some(report);
                 self.hardware_error = None;
+                self.driver_plan = None;
+                self.driver_plan_confirmed = false;
                 self.status = "Проверка комплектующих и драйверов выполнена (только чтение).".to_string();
             }
             Err(err) => {
@@ -414,6 +424,9 @@ impl AppState {
         });
         self.driver_search = None;
         self.driver_search_error = None;
+        self.selected_driver_updates.clear();
+        self.driver_plan = None;
+        self.driver_plan_confirmed = false;
         self.driver_search_receiver = Some(receiver);
         self.driver_search_in_progress = true;
         self.status = "Идёт read-only поиск драйверов в Windows Update.".to_string();
@@ -452,6 +465,54 @@ impl AppState {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             None => {}
+        }
+    }
+
+    fn create_driver_plan(&mut self) {
+        let Some(search) = self.driver_search.as_ref() else {
+            return;
+        };
+        let Some(hardware) = self.hardware.as_ref() else {
+            self.status = "Сначала обновите инвентаризацию устройств.".to_string();
+            return;
+        };
+        let Some(storage) = self.storage.as_ref() else {
+            self.status = "Не удалось открыть хранилище планов драйверов.".to_string();
+            return;
+        };
+        let system = match WindowsProbe.detect_system() {
+            Ok(system) => system,
+            Err(error) => {
+                self.status = format!("Не удалось обновить сведения о системе: {error}");
+                return;
+            }
+        };
+        let selected: Vec<_> = self
+            .selected_driver_updates
+            .iter()
+            .map(|(update_id, revision)| UpdateIdentity {
+                update_id: update_id.clone(),
+                revision: *revision,
+            })
+            .collect();
+        match build_driver_plan(&system, &hardware.devices, search, &selected) {
+            Ok(plan) => match storage.save_driver_plan(&plan) {
+                Ok(()) => {
+                    self.driver_plan = Some(plan);
+                    self.driver_plan_confirmed = false;
+                    self.status = "План драйверов сохранён. Проверьте состав и подтвердите его.".to_string();
+                }
+                Err(error) => {
+                    self.driver_plan = None;
+                    self.driver_plan_confirmed = false;
+                    self.status = format!("Не удалось сохранить план драйверов: {error}");
+                }
+            },
+            Err(error) => {
+                self.driver_plan = None;
+                self.driver_plan_confirmed = false;
+                self.status = format!("План драйверов заблокирован: {error}");
+            }
         }
     }
 
@@ -1206,8 +1267,8 @@ impl AppState {
                     .color(p.warn_fg));
             });
         }
-        if let Some(result) = &self.driver_search {
-            self.render_driver_candidates(ui, p, result);
+        if let Some(result) = self.driver_search.clone() {
+            self.render_driver_candidates(ui, p, &result);
         }
 
         if let Some(err) = &self.hardware_error {
@@ -1703,7 +1764,7 @@ impl AppState {
         }
     }
 
-    fn render_driver_candidates(&self, ui: &mut egui::Ui, p: Palette, result: &WuaSearchResult) {
+    fn render_driver_candidates(&mut self, ui: &mut egui::Ui, p: Palette, result: &WuaSearchResult) {
         let query = self.search.trim().to_ascii_lowercase();
         let mut seen = HashSet::new();
         let mut candidates = Vec::new();
@@ -1726,7 +1787,23 @@ impl AppState {
                 .show(ui, |ui| {
                     for update in candidates {
                         ui.separator();
-                        ui.label(RichText::new(&update.title).strong().color(p.text));
+                        let key = (
+                            update.identity.update_id.to_ascii_uppercase(),
+                            update.identity.revision,
+                        );
+                        let mut selected = self.selected_driver_updates.contains(&key);
+                        if ui
+                            .checkbox(&mut selected, RichText::new(&update.title).strong().color(p.text))
+                            .changed()
+                        {
+                            if selected {
+                                self.selected_driver_updates.push(key);
+                            } else {
+                                self.selected_driver_updates.retain(|candidate| candidate != &key);
+                            }
+                            self.driver_plan = None;
+                            self.driver_plan_confirmed = false;
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "UpdateID {} · ревизия {}",
@@ -1758,11 +1835,20 @@ impl AppState {
                             );
                         }
                         for device in &update.devices {
+                            let version = if device.version.is_empty() {
+                                "версия не опубликована"
+                            } else {
+                                &device.version
+                            };
+                            let date = if device.date.is_empty() {
+                                "дата неизвестна"
+                            } else {
+                                &device.date
+                            };
                             ui.label(
                                 RichText::new(format!(
-                                    "{} · {} · {} · v{} · {}",
-                                    device.class, device.model, device.provider, device.version,
-                                    device.date
+                                    "{} · {} · {} · {} · {}",
+                                    device.class, device.model, device.provider, version, date
                                 ))
                                 .size(11.0)
                                 .color(p.text_muted),
@@ -1781,6 +1867,89 @@ impl AppState {
                         }
                     }
                 });
+            let can_build = !self.selected_driver_updates.is_empty() && self.hardware.is_some();
+            if pill_button(
+                ui,
+                "Создать план драйверов",
+                p.cta_bg,
+                p.cta_fg,
+                can_build,
+            )
+            .clicked()
+            {
+                self.create_driver_plan();
+            }
+            if self.hardware.is_none() {
+                ui.label(
+                    RichText::new("Для сопоставления кандидатов сначала обновите инвентаризацию устройств.")
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+            }
+            if let Some(plan) = &self.driver_plan {
+                ui.separator();
+                ui.label(RichText::new(format!("План {}", plan.plan_id)).strong().color(p.text));
+                ui.label(
+                    RichText::new(format!(
+                        "Windows {} · SID {} · {} пакета(ов)",
+                        plan.target_build,
+                        plan.target_user_sid,
+                        plan.items.len()
+                    ))
+                    .size(11.0)
+                    .color(p.text_muted),
+                );
+                for item in &plan.items {
+                    let targets = item
+                        .targets
+                        .iter()
+                        .map(|target| format!("{} [{}]", target.name, target.instance_id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let driver_details = item
+                        .candidate
+                        .devices
+                        .iter()
+                        .map(|device| {
+                            format!(
+                                "{} · {} · {} · v{} · {}",
+                                if device.class.is_empty() { "класс неизвестен" } else { &device.class },
+                                if device.model.is_empty() { "модель неизвестна" } else { &device.model },
+                                if device.provider.is_empty() { "поставщик неизвестен" } else { &device.provider },
+                                if device.version.is_empty() { "неизвестно" } else { &device.version },
+                                if device.date.is_empty() { "дата неизвестна" } else { &device.date },
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let size = item
+                        .candidate
+                        .max_download_bytes
+                        .map(|bytes| format!("{} МБ", bytes / 1_048_576))
+                        .unwrap_or_else(|| "неизвестен".to_string());
+                    let reboot = reboot_behavior_label(item.candidate.reboot_behavior.as_deref());
+                    ui.label(
+                        RichText::new(format!(
+                            "{}. {} · Windows Update · UpdateID {} r{} · размер {} · перезагрузка {}",
+                            item.order + 1,
+                            item.candidate.title,
+                            item.candidate.identity.update_id,
+                            item.candidate.identity.revision,
+                            size,
+                            reboot
+                        ))
+                        .size(11.0)
+                        .color(p.text),
+                    );
+                    ui.label(RichText::new(format!("{targets} · {driver_details}"))
+                        .size(10.5)
+                        .color(p.text_muted));
+                }
+                ui.checkbox(
+                    &mut self.driver_plan_confirmed,
+                    "Подтверждаю состав и порядок плана драйверов",
+                );
+            }
         });
     }
 }

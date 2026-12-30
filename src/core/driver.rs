@@ -1,14 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::model::HardwareDevice;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::core::model::{HardwareDevice, SystemInfo};
+
+pub const DRIVER_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const DRIVER_LOG_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateIdentity {
     pub update_id: String,
     pub revision: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverDevice {
     pub instance_id: String,
     pub hardware_ids: Vec<String>,
@@ -22,7 +28,7 @@ pub struct DriverDevice {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverUpdate {
     pub identity: UpdateIdentity,
     pub title: String,
@@ -64,6 +70,315 @@ pub enum DeviceMatch {
     HardwareIds(String),
     Ambiguous(Vec<String>),
     NoMatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DriverSource {
+    WindowsUpdate,
+    Vendor { name: String },
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverPlanItem {
+    pub order: u32,
+    pub source: DriverSource,
+    pub candidate: DriverUpdate,
+    pub targets: Vec<HardwareDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverPlan {
+    pub schema_version: u32,
+    pub plan_id: String,
+    pub target_build: String,
+    pub target_user_sid: String,
+    pub items: Vec<DriverPlanItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverOperationStatus {
+    Pending,
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverOperation {
+    pub update_id: String,
+    pub revision: u32,
+    pub source: DriverSource,
+    pub target_instance_ids: Vec<String>,
+    pub status: DriverOperationStatus,
+    pub file_sha256: Vec<String>,
+    pub hresult: Option<i32>,
+    pub reboot_required: bool,
+    pub reason: Option<String>,
+    pub before: Vec<HardwareDevice>,
+    pub after: Vec<HardwareDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverLog {
+    pub schema_version: u32,
+    pub plan_id: String,
+    pub started_at_unix: u64,
+    pub finished_at_unix: Option<u64>,
+    pub restore_point_sequence: Option<u32>,
+    pub operations: Vec<DriverOperation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverExecutionContext {
+    pub system: SystemInfo,
+    pub inventory: Vec<HardwareDevice>,
+    pub search: WuaSearchResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverInstallOutcome {
+    pub succeeded: bool,
+    pub file_sha256: Vec<String>,
+    pub hresult: Option<i32>,
+    pub reboot_required: bool,
+    pub reason: Option<String>,
+    pub after: Vec<HardwareDevice>,
+}
+
+pub trait DriverQueueBackend {
+    fn current_context(&self) -> Result<DriverExecutionContext, String>;
+    fn install(
+        &self,
+        candidate: &DriverUpdate,
+        targets: &[HardwareDevice],
+    ) -> Result<DriverInstallOutcome, String>;
+}
+
+pub trait DriverQueueStorage {
+    fn acquire_driver_lock(&self) -> Result<Box<dyn std::any::Any>, String>;
+    fn save_driver_plan(&self, plan: &DriverPlan) -> Result<(), String>;
+    fn save_driver_log(&self, log: &DriverLog) -> Result<(), String>;
+}
+
+pub fn apply_driver_plan(
+    backend: &dyn DriverQueueBackend,
+    storage: &dyn DriverQueueStorage,
+    plan: &DriverPlan,
+    confirmed: bool,
+) -> Result<(DriverLog, bool), String> {
+    if !confirmed {
+        return Err("driver plan was not confirmed".to_string());
+    }
+    let _lock = storage.acquire_driver_lock()?;
+    let context = backend.current_context()?;
+    validate_driver_plan(plan, &context.system, &context.inventory, &context.search)?;
+    storage.save_driver_plan(plan)?;
+    let mut log = DriverLog {
+        schema_version: DRIVER_LOG_SCHEMA_VERSION,
+        plan_id: plan.plan_id.clone(),
+        started_at_unix: unix_now(),
+        finished_at_unix: None,
+        restore_point_sequence: None,
+        operations: plan
+            .items
+            .iter()
+            .map(|item| DriverOperation {
+                update_id: item.candidate.identity.update_id.clone(),
+                revision: item.candidate.identity.revision,
+                source: item.source.clone(),
+                target_instance_ids: item
+                    .targets
+                    .iter()
+                    .map(|target| target.instance_id.clone())
+                    .collect(),
+                status: DriverOperationStatus::Pending,
+                file_sha256: Vec::new(),
+                hresult: None,
+                reboot_required: false,
+                reason: None,
+                before: item.targets.clone(),
+                after: Vec::new(),
+            })
+            .collect(),
+    };
+    storage.save_driver_log(&log)?;
+    for (index, item) in plan.items.iter().enumerate() {
+        let operation = &mut log.operations[index];
+        match backend.install(&item.candidate, &item.targets) {
+            Ok(outcome) => {
+                operation.status = if outcome.succeeded {
+                    DriverOperationStatus::Succeeded
+                } else {
+                    DriverOperationStatus::Failed
+                };
+                operation.file_sha256 = outcome.file_sha256;
+                operation.hresult = outcome.hresult;
+                operation.reboot_required = outcome.reboot_required;
+                operation.reason = outcome.reason;
+                operation.after = outcome.after;
+            }
+            Err(error) => {
+                operation.status = DriverOperationStatus::Failed;
+                operation.reason = Some(error);
+            }
+        }
+        storage.save_driver_log(&log)?;
+    }
+    log.finished_at_unix = Some(unix_now());
+    let reboot_required = log
+        .operations
+        .iter()
+        .any(|operation| operation.reboot_required);
+    storage.save_driver_log(&log)?;
+    Ok((log, reboot_required))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn driver_plan_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("driver-{nanos}-{}", std::process::id())
+}
+
+fn identity_matches(left: &UpdateIdentity, right: &UpdateIdentity) -> bool {
+    left.revision == right.revision && left.update_id.eq_ignore_ascii_case(&right.update_id)
+}
+
+fn flatten_updates<'a>(updates: &'a [DriverUpdate], out: &mut Vec<&'a DriverUpdate>) {
+    for update in updates {
+        out.push(update);
+        flatten_updates(&update.components, out);
+    }
+}
+
+pub fn build_driver_plan(
+    system: &SystemInfo,
+    inventory: &[HardwareDevice],
+    search: &WuaSearchResult,
+    selected: &[UpdateIdentity],
+) -> Result<DriverPlan, String> {
+    validate_wua_search(search)?;
+    if selected.is_empty() {
+        return Err("no driver updates selected".to_string());
+    }
+    let mut available = Vec::new();
+    flatten_updates(&search.updates, &mut available);
+    let mut seen_updates = HashSet::new();
+    let mut used_devices = HashSet::new();
+    let mut items = Vec::with_capacity(selected.len());
+    for (order, identity) in selected.iter().enumerate() {
+        let selection_key = (identity.update_id.to_ascii_uppercase(), identity.revision);
+        if !seen_updates.insert(selection_key) {
+            return Err("driver update selection contains a duplicate revision".to_string());
+        }
+        if identity.update_id.trim().is_empty() || identity.revision == 0 {
+            return Err("selected driver has an incomplete update identity".to_string());
+        }
+        let matches: Vec<_> = available
+            .iter()
+            .copied()
+            .filter(|candidate| identity_matches(&candidate.identity, identity))
+            .collect();
+        let candidate = match matches.as_slice() {
+            [candidate] => *candidate,
+            [] => return Err("selected driver revision is no longer available".to_string()),
+            _ => return Err("selected update identity is ambiguous".to_string()),
+        };
+        if update_contains_firmware(candidate) {
+            return Err(format!("{} includes Firmware or UEFI", candidate.title));
+        }
+        if candidate.devices.is_empty() {
+            return Err(format!("{} has no target device metadata", candidate.title));
+        }
+        let mut targets = Vec::new();
+        for update_device in &candidate.devices {
+            let instance_id = match match_update_device(update_device, inventory) {
+                DeviceMatch::ExactInstance(id) | DeviceMatch::HardwareIds(id) => id,
+                DeviceMatch::Ambiguous(_) => {
+                    return Err(format!("{} maps to multiple devices", candidate.title));
+                }
+                DeviceMatch::NoMatch => {
+                    return Err(format!("{} has no matching device", candidate.title));
+                }
+            };
+            let target = inventory
+                .iter()
+                .find(|device| device.instance_id == instance_id)
+                .ok_or_else(|| format!("{} target device disappeared", candidate.title))?;
+            if device_is_firmware(target) {
+                return Err(format!(
+                    "{} targets a Firmware or UEFI device",
+                    candidate.title
+                ));
+            }
+            if !used_devices.insert(target.instance_id.to_ascii_uppercase()) {
+                return Err(format!(
+                    "multiple selected updates target {}",
+                    target.instance_id
+                ));
+            }
+            targets.push(target.clone());
+        }
+        items.push(DriverPlanItem {
+            order: order as u32,
+            source: DriverSource::WindowsUpdate,
+            candidate: candidate.clone(),
+            targets,
+        });
+    }
+    Ok(DriverPlan {
+        schema_version: DRIVER_PLAN_SCHEMA_VERSION,
+        plan_id: driver_plan_id(),
+        target_build: system.full_build(),
+        target_user_sid: system.user_sid.clone(),
+        items,
+    })
+}
+
+pub fn validate_driver_plan(
+    plan: &DriverPlan,
+    system: &SystemInfo,
+    inventory: &[HardwareDevice],
+    search: &WuaSearchResult,
+) -> Result<(), String> {
+    if plan.schema_version != DRIVER_PLAN_SCHEMA_VERSION {
+        return Err("unsupported driver plan schema".to_string());
+    }
+    if plan.items.is_empty() || plan.plan_id.trim().is_empty() {
+        return Err("driver plan is empty or has no ID".to_string());
+    }
+    if plan.target_build != system.full_build() || plan.target_user_sid != system.user_sid {
+        return Err("driver plan target build or user changed".to_string());
+    }
+    if plan
+        .items
+        .iter()
+        .enumerate()
+        .any(|(index, item)| item.order != index as u32)
+    {
+        return Err("driver plan order is invalid".to_string());
+    }
+    let selected: Vec<_> = plan
+        .items
+        .iter()
+        .map(|item| item.candidate.identity.clone())
+        .collect();
+    let current = build_driver_plan(system, inventory, search, &selected)?;
+    if plan.items != current.items {
+        return Err("driver plan metadata, device state, or package order changed".to_string());
+    }
+    Ok(())
 }
 
 pub fn match_update_device(candidate: &DriverDevice, inventory: &[HardwareDevice]) -> DeviceMatch {
@@ -138,6 +453,15 @@ pub fn device_uses_generic_microsoft_driver(device: &HardwareDevice) -> bool {
         .installed_driver
         .as_ref()
         .is_some_and(|driver| driver.provider.trim().eq_ignore_ascii_case("Microsoft"))
+}
+
+pub fn reboot_behavior_label(value: Option<&str>) -> &'static str {
+    match value {
+        Some("required") => "нужна",
+        Some("may_request") => "может потребоваться",
+        Some("user_input") => "возможен запрос пользователя",
+        _ => "неизвестно",
+    }
 }
 
 pub fn validate_wua_search(result: &WuaSearchResult) -> Result<(), String> {
@@ -267,6 +591,8 @@ fn is_sha256(value: &str) -> bool {
 mod tests {
     use super::*;
     use crate::core::model::InstalledDriver;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn identity(revision: u32) -> UpdateIdentity {
         UpdateIdentity {
@@ -303,6 +629,52 @@ mod tests {
                 inf_name: "display.inf".to_string(),
                 manufacturer: "Board Vendor".to_string(),
             }),
+        }
+    }
+
+    fn system_info() -> SystemInfo {
+        SystemInfo {
+            os_name: "Windows 11".into(),
+            edition_id: "Professional".into(),
+            display_version: "26H2".into(),
+            architecture: "x64".into(),
+            build: 26300,
+            ubr: 10251,
+            user_sid: "S-1-5-21-1".into(),
+            is_elevated: false,
+        }
+    }
+
+    fn driver_update(revision: u32, title: &str, instance_id: &str) -> DriverUpdate {
+        DriverUpdate {
+            identity: identity(revision),
+            title: title.into(),
+            devices: vec![DriverDevice {
+                instance_id: instance_id.into(),
+                hardware_ids: vec!["PCI\\VEN_1002&DEV_1234".into()],
+                class: "Display".into(),
+                model: "GPU".into(),
+                provider: "Vendor".into(),
+                version: format!("2.{revision}"),
+                date: "2026-01-01".into(),
+                inf_name: "oem42.inf".into(),
+                problem_code: None,
+                status: None,
+            }],
+            components: Vec::new(),
+            firmware_class: false,
+            downloaded: false,
+            eula_accepted: false,
+            max_download_bytes: Some(1024),
+            reboot_behavior: Some("1".into()),
+        }
+    }
+
+    fn search_with(updates: Vec<DriverUpdate>) -> WuaSearchResult {
+        WuaSearchResult {
+            result_code: 2,
+            warnings: Vec::new(),
+            updates,
         }
     }
 
@@ -420,6 +792,20 @@ mod tests {
     }
 
     #[test]
+    fn reboot_behavior_is_reported_without_guessing() {
+        assert_eq!(reboot_behavior_label(Some("required")), "нужна");
+        assert_eq!(
+            reboot_behavior_label(Some("may_request")),
+            "может потребоваться"
+        );
+        assert_eq!(
+            reboot_behavior_label(Some("user_input")),
+            "возможен запрос пользователя"
+        );
+        assert_eq!(reboot_behavior_label(None), "неизвестно");
+    }
+
+    #[test]
     fn device_matching_prefers_instance_id_and_blocks_ambiguous_hardware_ids() {
         let inventory = vec![
             hardware_device("PCI\\VEN_1002&DEV_1234\\A", "PCI\\VEN_1002&DEV_1234"),
@@ -474,6 +860,242 @@ mod tests {
             match_update_device(&candidate, &[device]),
             DeviceMatch::HardwareIds("PCI\\TEST\\0".into())
         );
+    }
+
+    #[test]
+    fn driver_plan_binds_order_identity_build_sid_and_device_state() {
+        let system = system_info();
+        let inventory = vec![hardware_device(
+            "PCI\\VEN_1002&DEV_1234\\A",
+            "PCI\\VEN_1002&DEV_1234",
+        )];
+        let search = search_with(vec![driver_update(
+            1,
+            "Display driver",
+            "PCI\\VEN_1002&DEV_1234\\A",
+        )]);
+        let plan = build_driver_plan(&system, &inventory, &search, &[identity(1)]).unwrap();
+        assert_eq!(plan.items[0].order, 0);
+        assert_eq!(plan.target_build, "26300.10251");
+        assert!(validate_driver_plan(&plan, &system, &inventory, &search).is_ok());
+
+        let mut changed_device = inventory.clone();
+        changed_device[0].status = Some("Error".into());
+        assert!(validate_driver_plan(&plan, &system, &changed_device, &search).is_err());
+        let mut changed_system = system.clone();
+        changed_system.user_sid = "S-1-5-21-2".into();
+        assert!(validate_driver_plan(&plan, &changed_system, &inventory, &search).is_err());
+        assert!(
+            validate_driver_plan(&plan, &system, &inventory, &search_with(Vec::new())).is_err()
+        );
+    }
+
+    #[test]
+    fn driver_plan_blocks_firmware_duplicates_and_competing_updates() {
+        let system = system_info();
+        let inventory = vec![hardware_device(
+            "PCI\\VEN_1002&DEV_1234\\A",
+            "PCI\\VEN_1002&DEV_1234",
+        )];
+        let mut firmware = driver_update(1, "Display driver", "PCI\\VEN_1002&DEV_1234\\A");
+        firmware.components.push(DriverUpdate {
+            identity: identity(2),
+            title: "Firmware component".into(),
+            devices: Vec::new(),
+            components: Vec::new(),
+            firmware_class: true,
+            downloaded: false,
+            eula_accepted: false,
+            max_download_bytes: None,
+            reboot_behavior: None,
+        });
+        assert!(build_driver_plan(
+            &system,
+            &inventory,
+            &search_with(vec![firmware]),
+            &[identity(1)]
+        )
+        .unwrap_err()
+        .contains("Firmware"));
+
+        let two = search_with(vec![
+            driver_update(1, "Display driver", "PCI\\VEN_1002&DEV_1234\\A"),
+            driver_update(2, "Alternate display driver", "PCI\\VEN_1002&DEV_1234\\A"),
+        ]);
+        assert!(build_driver_plan(&system, &inventory, &two, &[identity(1), identity(2)]).is_err());
+        assert!(build_driver_plan(&system, &inventory, &two, &[identity(1), identity(1)]).is_err());
+    }
+
+    struct MockQueueBackend {
+        context: RefCell<DriverExecutionContext>,
+        outcomes: RefCell<Vec<Result<DriverInstallOutcome, String>>>,
+        install_calls: RefCell<usize>,
+    }
+
+    impl DriverQueueBackend for MockQueueBackend {
+        fn current_context(&self) -> Result<DriverExecutionContext, String> {
+            Ok(self.context.borrow().clone())
+        }
+
+        fn install(
+            &self,
+            _candidate: &DriverUpdate,
+            _targets: &[HardwareDevice],
+        ) -> Result<DriverInstallOutcome, String> {
+            *self.install_calls.borrow_mut() += 1;
+            let mut outcomes = self.outcomes.borrow_mut();
+            if outcomes.is_empty() {
+                return Ok(DriverInstallOutcome {
+                    succeeded: true,
+                    file_sha256: vec!["a".repeat(64)],
+                    hresult: Some(0),
+                    reboot_required: false,
+                    reason: None,
+                    after: Vec::new(),
+                });
+            }
+            outcomes.remove(0)
+        }
+    }
+
+    struct MockQueueStorage {
+        locked: Rc<RefCell<bool>>,
+        fail_log_save_at: Option<usize>,
+        log_save_calls: RefCell<usize>,
+        saved_plans: RefCell<Vec<DriverPlan>>,
+        saved_logs: RefCell<Vec<DriverLog>>,
+    }
+
+    struct MockDriverLock(Rc<RefCell<bool>>);
+
+    impl Drop for MockDriverLock {
+        fn drop(&mut self) {
+            *self.0.borrow_mut() = false;
+        }
+    }
+
+    impl DriverQueueStorage for MockQueueStorage {
+        fn acquire_driver_lock(&self) -> Result<Box<dyn std::any::Any>, String> {
+            if *self.locked.borrow() {
+                return Err("another operation is already active".to_string());
+            }
+            *self.locked.borrow_mut() = true;
+            Ok(Box::new(MockDriverLock(self.locked.clone())))
+        }
+
+        fn save_driver_plan(&self, plan: &DriverPlan) -> Result<(), String> {
+            self.saved_plans.borrow_mut().push(plan.clone());
+            Ok(())
+        }
+
+        fn save_driver_log(&self, log: &DriverLog) -> Result<(), String> {
+            let mut calls = self.log_save_calls.borrow_mut();
+            *calls += 1;
+            if self.fail_log_save_at == Some(*calls) {
+                return Err("simulated driver log write failure".to_string());
+            }
+            self.saved_logs.borrow_mut().push(log.clone());
+            Ok(())
+        }
+    }
+
+    fn two_target_plan() -> (DriverPlan, DriverExecutionContext) {
+        let system = system_info();
+        let first = hardware_device("PCI\\GPU\\A", "PCI\\VEN_1002&DEV_1234");
+        let second = hardware_device("PCI\\GPU\\B", "PCI\\VEN_1002&DEV_1234");
+        let search = search_with(vec![
+            driver_update(1, "First display driver", "PCI\\GPU\\A"),
+            driver_update(2, "Second display driver", "PCI\\GPU\\B"),
+        ]);
+        let inventory = vec![first, second];
+        let selected = vec![identity(1), identity(2)];
+        let plan = build_driver_plan(&system, &inventory, &search, &selected).unwrap();
+        (
+            plan,
+            DriverExecutionContext {
+                system,
+                inventory,
+                search,
+            },
+        )
+    }
+
+    fn mock_queue_storage(fail_log_save_at: Option<usize>) -> MockQueueStorage {
+        MockQueueStorage {
+            locked: Rc::new(RefCell::new(false)),
+            fail_log_save_at,
+            log_save_calls: RefCell::new(0),
+            saved_plans: RefCell::new(Vec::new()),
+            saved_logs: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn mock_install_outcome(succeeded: bool, reboot_required: bool) -> DriverInstallOutcome {
+        DriverInstallOutcome {
+            succeeded,
+            file_sha256: vec!["a".repeat(64)],
+            hresult: Some(if succeeded { 0 } else { -1 }),
+            reboot_required,
+            reason: (!succeeded).then(|| "simulated install failure".to_string()),
+            after: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn driver_queue_requires_confirmation_and_revalidates_before_changes() {
+        let (plan, context) = two_target_plan();
+        let backend = MockQueueBackend {
+            context: RefCell::new(context.clone()),
+            outcomes: RefCell::new(Vec::new()),
+            install_calls: RefCell::new(0),
+        };
+        let storage = mock_queue_storage(None);
+        assert!(apply_driver_plan(&backend, &storage, &plan, false).is_err());
+        assert_eq!(*backend.install_calls.borrow(), 0);
+        assert!(storage.saved_plans.borrow().is_empty());
+
+        let mut stale_context = context;
+        stale_context.system.ubr += 1;
+        *backend.context.borrow_mut() = stale_context;
+        assert!(apply_driver_plan(&backend, &storage, &plan, true).is_err());
+        assert_eq!(*backend.install_calls.borrow(), 0);
+        assert!(storage.saved_plans.borrow().is_empty());
+    }
+
+    #[test]
+    fn driver_queue_logs_failure_and_continues_independent_updates() {
+        let (plan, context) = two_target_plan();
+        let backend = MockQueueBackend {
+            context: RefCell::new(context),
+            outcomes: RefCell::new(vec![
+                Ok(mock_install_outcome(false, false)),
+                Ok(mock_install_outcome(true, true)),
+            ]),
+            install_calls: RefCell::new(0),
+        };
+        let storage = mock_queue_storage(None);
+        let (log, reboot) = apply_driver_plan(&backend, &storage, &plan, true).unwrap();
+        assert_eq!(*backend.install_calls.borrow(), 2);
+        assert_eq!(log.operations[0].status, DriverOperationStatus::Failed);
+        assert_eq!(log.operations[1].status, DriverOperationStatus::Succeeded);
+        assert!(reboot);
+        assert!(log.finished_at_unix.is_some());
+        assert_eq!(storage.saved_logs.borrow().last(), Some(&log));
+        assert!(!*storage.locked.borrow());
+    }
+
+    #[test]
+    fn driver_queue_stops_after_journal_failure() {
+        let (plan, context) = two_target_plan();
+        let backend = MockQueueBackend {
+            context: RefCell::new(context),
+            outcomes: RefCell::new(Vec::new()),
+            install_calls: RefCell::new(0),
+        };
+        let storage = mock_queue_storage(Some(2));
+        assert!(apply_driver_plan(&backend, &storage, &plan, true).is_err());
+        assert_eq!(*backend.install_calls.borrow(), 1);
+        assert!(!*storage.locked.borrow());
     }
 
     #[test]

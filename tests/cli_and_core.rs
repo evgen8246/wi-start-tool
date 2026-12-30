@@ -8,8 +8,10 @@ use wi_start_tool::cli::{
 use wi_start_tool::core::{
     apply_installer_plan, apply_plan, build_installer_plan, build_plan, format_hardware_human,
     format_scan_human, rollback_log, run_scan, Action, ActionCategory, ActionScope, Catalog,
-    device_is_firmware, device_is_problematic, Confirmations, InstallerBackend, InstallerRequest,
-    OperationStatus, Plan, RegSnapshot,
+    device_is_firmware, device_is_problematic, Confirmations, DriverLog, DriverOperation,
+    DriverOperationStatus, DriverPlan, DriverPlanItem, DriverQueueStorage, DriverSource,
+    DriverUpdate, HardwareDevice, InstallerBackend, InstallerRequest, OperationStatus, Plan,
+    RegSnapshot, UpdateIdentity, DRIVER_LOG_SCHEMA_VERSION, DRIVER_PLAN_SCHEMA_VERSION,
     Reversibility, RunLog, RunStorage, StateBackend, SystemInfo, SystemProbe,
     CATALOG_SCHEMA_VERSION,
 };
@@ -25,7 +27,9 @@ use wi_start_tool::platform::windows::installer::{
     detect_exe_framework_from_bytes, interpret_exit_code, resolve_silent_args, ExeFramework,
 };
 use wi_start_tool::platform::windows::{os_name_from_build, policy_value_conflicts};
-use wi_start_tool::storage::{load_embedded_catalog, parse_catalog, FileStorage};
+use wi_start_tool::storage::{
+    load_embedded_catalog, parse_catalog, parse_driver_log, parse_driver_plan, FileStorage,
+};
 
 #[derive(Clone)]
 struct MockBackend {
@@ -441,6 +445,101 @@ fn file_storage_lock_and_interrupted_log_detection() {
     assert_eq!(storage.find_interrupted_logs().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn driver_plan_and_log_storage_are_versioned_and_separate_from_legacy_logs() {
+    let root = std::env::temp_dir().join(format!("wi-start-tool-driver-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let storage = FileStorage::new(root.clone());
+    let target = HardwareDevice {
+        instance_id: "PCI\\TEST\\0".into(),
+        name: "Display Adapter".into(),
+        class: "Display".into(),
+        manufacturer: "Vendor".into(),
+        hardware_ids: vec!["PCI\\VEN_1002".into()],
+        compatible_ids: Vec::new(),
+        status: Some("OK".into()),
+        problem_code: Some(0),
+        installed_driver: None,
+    };
+    let candidate = DriverUpdate {
+        identity: UpdateIdentity {
+            update_id: "11111111-2222-3333-4444-555555555555".into(),
+            revision: 1,
+        },
+        title: "Display driver".into(),
+        devices: Vec::new(),
+        components: Vec::new(),
+        firmware_class: false,
+        downloaded: false,
+        eula_accepted: false,
+        max_download_bytes: Some(1024),
+        reboot_behavior: Some("1".into()),
+    };
+    let plan = DriverPlan {
+        schema_version: DRIVER_PLAN_SCHEMA_VERSION,
+        plan_id: "driver-test-plan".into(),
+        target_build: "26300.10251".into(),
+        target_user_sid: "S-1-5-21-1".into(),
+        items: vec![DriverPlanItem {
+            order: 0,
+            source: DriverSource::WindowsUpdate,
+            candidate,
+            targets: vec![target.clone()],
+        }],
+    };
+    let log = DriverLog {
+        schema_version: DRIVER_LOG_SCHEMA_VERSION,
+        plan_id: plan.plan_id.clone(),
+        started_at_unix: 1,
+        finished_at_unix: None,
+        restore_point_sequence: None,
+        operations: vec![DriverOperation {
+            update_id: plan.items[0].candidate.identity.update_id.clone(),
+            revision: 1,
+            source: DriverSource::WindowsUpdate,
+            target_instance_ids: vec![target.instance_id.clone()],
+            status: DriverOperationStatus::Pending,
+            file_sha256: Vec::new(),
+            hresult: None,
+            reboot_required: false,
+            reason: None,
+            before: vec![target],
+            after: Vec::new(),
+        }],
+    };
+
+    storage.save_driver_plan(&plan).unwrap();
+    storage.save_driver_log(&log).unwrap();
+    assert_eq!(
+        storage
+            .load_driver_plan_file(&storage.driver_plan_path(&plan.plan_id))
+            .unwrap(),
+        plan
+    );
+    assert_eq!(
+        storage
+            .load_driver_log_file(&storage.driver_log_path(&log.plan_id))
+            .unwrap(),
+        log
+    );
+    assert_eq!(storage.find_interrupted_driver_logs().unwrap().len(), 1);
+    assert!(storage.find_interrupted_logs().unwrap().is_empty());
+    assert!(storage.latest_applied_log().unwrap().is_none());
+    assert!(parse_driver_plan(
+        &serde_json::to_string(&DriverPlan {
+            schema_version: DRIVER_PLAN_SCHEMA_VERSION + 1,
+            ..storage
+                .load_driver_plan_file(&storage.driver_plan_path("driver-test-plan"))
+                .unwrap()
+        })
+        .unwrap()
+    )
+    .is_err());
+    assert!(parse_driver_log(&serde_json::to_string(&log).unwrap()).is_ok());
+
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

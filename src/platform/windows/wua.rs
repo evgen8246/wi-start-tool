@@ -183,7 +183,14 @@ function Convert-Update($update) {
   $children = @()
   try { $children = @($update.BundledUpdates | ForEach-Object { Convert-Update $_ }) } catch { }
   $reboot = $null
-  try { $reboot = [string]$update.InstallationBehavior.RebootBehavior } catch { }
+  try {
+    $reboot = switch ([int]$update.InstallationBehavior.RebootBehavior) {
+      0 { 'may_request' }
+      1 { 'required' }
+      2 { 'user_input' }
+      default { $null }
+    }
+  } catch { }
   [ordered]@{
     identity = [ordered]@{ update_id = [string]$update.Identity.UpdateID; revision = [uint32]$update.Identity.RevisionNumber }
     title = AsString $update.Title
@@ -238,7 +245,7 @@ mod tests {
                 "downloaded":false,
                 "eula_accepted":false,
                 "max_download_bytes":1024,
-                "reboot_behavior":"1"
+                "reboot_behavior":"required"
             }]
         }"#;
         let result = parse_wua_search_json(raw).unwrap();

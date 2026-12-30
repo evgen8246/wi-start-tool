@@ -4,7 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::core::{
-    is_known_handler, Catalog, Plan, RunLog, RunStorage, ScanResult, CATALOG_SCHEMA_VERSION,
+    is_known_handler, Catalog, DriverLog, DriverPlan, DriverQueueStorage, Plan, RunLog, RunStorage,
+    ScanResult, CATALOG_SCHEMA_VERSION, DRIVER_LOG_SCHEMA_VERSION, DRIVER_PLAN_SCHEMA_VERSION,
     PLAN_SCHEMA_VERSION, RUN_LOG_SCHEMA_VERSION, SCAN_SCHEMA_VERSION,
 };
 
@@ -53,6 +54,26 @@ pub fn parse_plan(json: &str) -> Result<Plan, String> {
 pub fn parse_run_log(json: &str) -> Result<RunLog, String> {
     let log: RunLog = serde_json::from_str(json).map_err(|e| format!("invalid run_log JSON: {e}"))?;
     check_schema("run_log", log.schema_version, RUN_LOG_SCHEMA_VERSION)?;
+    Ok(log)
+}
+
+pub fn parse_driver_plan(json: &str) -> Result<DriverPlan, String> {
+    let plan: DriverPlan =
+        serde_json::from_str(json).map_err(|e| format!("invalid driver plan JSON: {e}"))?;
+    check_schema("driver_plan", plan.schema_version, DRIVER_PLAN_SCHEMA_VERSION)?;
+    if plan.plan_id.trim().is_empty() || plan.items.is_empty() {
+        return Err("driver plan is missing its ID or items".to_string());
+    }
+    Ok(plan)
+}
+
+pub fn parse_driver_log(json: &str) -> Result<DriverLog, String> {
+    let log: DriverLog =
+        serde_json::from_str(json).map_err(|e| format!("invalid driver log JSON: {e}"))?;
+    check_schema("driver_log", log.schema_version, DRIVER_LOG_SCHEMA_VERSION)?;
+    if log.plan_id.trim().is_empty() {
+        return Err("driver log is missing its plan ID".to_string());
+    }
     Ok(log)
 }
 
@@ -121,6 +142,18 @@ impl FileStorage {
         self.root.join("logs").join(format!("{plan_id}.json"))
     }
 
+    pub fn driver_plan_path(&self, plan_id: &str) -> PathBuf {
+        self.root
+            .join("driver-plans")
+            .join(format!("{plan_id}.json"))
+    }
+
+    pub fn driver_log_path(&self, plan_id: &str) -> PathBuf {
+        self.root
+            .join("driver-logs")
+            .join(format!("{plan_id}.json"))
+    }
+
     pub fn load_plan_file(&self, path: &Path) -> Result<Plan, String> {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read plan {}: {e}", path.display()))?;
@@ -131,6 +164,38 @@ impl FileStorage {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read log {}: {e}", path.display()))?;
         parse_run_log(&text)
+    }
+
+    pub fn load_driver_plan_file(&self, path: &Path) -> Result<DriverPlan, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read driver plan {}: {e}", path.display()))?;
+        parse_driver_plan(&text)
+    }
+
+    pub fn load_driver_log_file(&self, path: &Path) -> Result<DriverLog, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read driver log {}: {e}", path.display()))?;
+        parse_driver_log(&text)
+    }
+
+    pub fn find_interrupted_driver_logs(&self) -> Result<Vec<DriverLog>, String> {
+        let dir = self.root.join("driver-logs");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut interrupted = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(log) = self.load_driver_log_file(&path) {
+                if log.finished_at_unix.is_none() {
+                    interrupted.push(log);
+                }
+            }
+        }
+        Ok(interrupted)
     }
 
     pub fn latest_applied_log(&self) -> Result<Option<RunLog>, String> {
@@ -208,5 +273,23 @@ impl RunStorage for FileStorage {
             }
         }
         Ok(interrupted)
+    }
+}
+
+impl DriverQueueStorage for FileStorage {
+    fn acquire_driver_lock(&self) -> Result<Box<dyn std::any::Any>, String> {
+        <Self as RunStorage>::acquire_lock(self)
+    }
+
+    fn save_driver_plan(&self, plan: &DriverPlan) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(plan)
+            .map_err(|e| format!("failed to serialize driver plan: {e}"))?;
+        write_atomic(&self.driver_plan_path(&plan.plan_id), &json)
+    }
+
+    fn save_driver_log(&self, log: &DriverLog) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(log)
+            .map_err(|e| format!("failed to serialize driver log: {e}"))?;
+        write_atomic(&self.driver_log_path(&log.plan_id), &json)
     }
 }
