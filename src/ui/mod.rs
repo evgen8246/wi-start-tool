@@ -367,6 +367,48 @@ impl AppState {
             }
         }
     }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        let mut ignored = 0usize;
+        for file in dropped {
+            let path = file.path();
+            let ext_ok = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("msi") || e.eq_ignore_ascii_case("exe"));
+            if !ext_ok {
+                ignored += 1;
+                continue;
+            }
+            let path_str = path.to_string_lossy().to_string();
+            if self.installer_requests.iter().any(|r| r.path == path_str) {
+                continue;
+            }
+            self.installer_requests.push(InstallerRequest {
+                path: path_str,
+                args: Vec::new(),
+                requires_reboot_before: false,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.tab = Tab::Installers;
+            self.installer_plan = None;
+            self.installer_confirmed = false;
+            self.status = if ignored > 0 {
+                format!("Добавлено установщиков: {added} (пропущено не MSI/EXE: {ignored}).")
+            } else {
+                format!("Добавлено установщиков: {added}. Укажите аргументы для EXE и постройте очередь.")
+            };
+        } else if ignored > 0 {
+            self.status = format!("Пропущено файлов: {ignored} (поддерживаются только .msi и .exe).");
+        }
+    }
 }
 
 fn apply_visuals(ctx: &egui::Context, p: Palette) {
@@ -743,6 +785,43 @@ impl AppState {
     }
 
     fn render_installers_tab(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let drop_fill = if hovering_files {
+            p.accent_cleanup.gamma_multiply(0.35)
+        } else {
+            p.card_muted
+        };
+        let drop_stroke = if hovering_files {
+            Stroke::new(2.0, p.cta_bg)
+        } else {
+            Stroke::new(1.5, p.border)
+        };
+        egui::Frame::new()
+            .fill(drop_fill)
+            .stroke(drop_stroke)
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::symmetric(16, 18))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(if hovering_files {
+                            "Отпустите файлы, чтобы добавить их в очередь"
+                        } else {
+                            "Перетащите сюда установщики .exe или .msi из Проводника"
+                        })
+                        .strong()
+                        .size(14.5)
+                        .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Можно перетащить сразу несколько файлов в любое место окна")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+        ui.add_space(8.0);
+
         card_frame(p).show(ui, |ui| {
             ui.label(
                 RichText::new("Пакетная тихая установка (MSI / EXE)")
@@ -804,22 +883,81 @@ impl AppState {
 
         if !self.installer_requests.is_empty() {
             ui.add_space(8.0);
+            let mut remove_idx: Option<usize> = None;
+            let mut edited = false;
             card_frame(p).show(ui, |ui| {
-                ui.label(RichText::new("Пакеты в очереди:").strong().color(p.text));
-                for (i, req) in self.installer_requests.iter().enumerate() {
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{}. {} | args={:?} | defer_on_reboot={}",
-                            i + 1,
-                            req.path,
-                            req.args,
-                            req.requires_reboot_before
+                            "Пакеты в очереди: {}",
+                            self.installer_requests.len()
                         ))
-                        .size(12.0)
-                        .color(p.text_muted),
+                        .strong()
+                        .color(p.text),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if chip_button(ui, p, "Очистить", false).clicked() {
+                            self.installer_requests.clear();
+                            self.installer_plan = None;
+                            self.installer_confirmed = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                for (i, req) in self.installer_requests.iter_mut().enumerate() {
+                    let is_exe = std::path::Path::new(&req.path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}.", i + 1)).strong().color(p.text));
+                        ui.label(RichText::new(&req.path).size(12.0).color(p.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if chip_button(ui, p, "Убрать", false).clicked() {
+                                remove_idx = Some(i);
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        if is_exe {
+                            ui.label(RichText::new("   Аргументы EXE:").size(11.5).color(p.text_muted));
+                            let mut args_str = req.args.join(" ");
+                            if ui
+                                .add_sized(
+                                    [200.0, 22.0],
+                                    egui::TextEdit::singleline(&mut args_str)
+                                        .hint_text("/VERYSILENT /S"),
+                                )
+                                .changed()
+                            {
+                                req.args = args_str.split_whitespace().map(String::from).collect();
+                                edited = true;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("   MSI: автоматически /qn /norestart")
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+                        if ui
+                            .checkbox(&mut req.requires_reboot_before, "Отложить при перезагрузке")
+                            .changed()
+                        {
+                            edited = true;
+                        }
+                    });
+                    ui.add_space(4.0);
                 }
             });
+            if let Some(idx) = remove_idx {
+                self.installer_requests.remove(idx);
+                self.installer_plan = None;
+                self.installer_confirmed = false;
+            } else if edited {
+                self.installer_plan = None;
+                self.installer_confirmed = false;
+            }
         }
 
         let mut trigger_run_queue = false;
@@ -1070,6 +1208,7 @@ impl AppState {
 
 impl eframe::App for AppState {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_dropped_files(ui.ctx());
         let p = self.palette();
         apply_visuals(ui.ctx(), p);
 
