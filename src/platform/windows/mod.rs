@@ -15,6 +15,51 @@ pub fn os_name_from_build(build: u32) -> &'static str {
     }
 }
 
+/// Returns true if a policy DWORD overrides the setting.
+/// `conflict_value == None` means any existing DWORD counts as managed/conflicting.
+pub fn policy_value_conflicts(value: u32, conflict_value: Option<u32>) -> bool {
+    match conflict_value {
+        Some(expected) => value == expected,
+        None => true,
+    }
+}
+
+fn format_app_inspect_result(
+    action: &Action,
+    result: appx::AppxInspectResult,
+) -> (bool, String, Option<String>) {
+    match result {
+        appx::AppxInspectResult::NotInstalled => (
+            false,
+            "not installed".to_string(),
+            Some("not installed in current user profile".to_string()),
+        ),
+        appx::AppxInspectResult::Ambiguous(n) => (
+            false,
+            "ambiguous".to_string(),
+            Some(format!("ambiguous package match ({n} packages)")),
+        ),
+        appx::AppxInspectResult::NonRemovable(full) => (
+            false,
+            "non-removable".to_string(),
+            Some(format!("{full} is marked NonRemovable")),
+        ),
+        appx::AppxInspectResult::Removable { info, note } => {
+            let reinstall = action
+                .reinstall_hint
+                .as_deref()
+                .map(|h| format!("reinstall: {h}"));
+            let combined: Vec<String> = [note, reinstall].into_iter().flatten().collect();
+            let skip_or_note = if combined.is_empty() {
+                None
+            } else {
+                Some(combined.join("; "))
+            };
+            (true, format!("installed ({})", info.package_full_name), skip_or_note)
+        }
+    }
+}
+
 #[cfg(windows)]
 impl SystemProbe for WindowsProbe {
     fn detect_system(&self) -> Result<SystemInfo, String> {
@@ -113,36 +158,31 @@ impl StateBackend for WindowsProbe {
             .package_id
             .as_deref()
             .ok_or_else(|| format!("missing package_id for '{}'", action.id))?;
-        match appx::inspect_package(pkg)? {
-            appx::AppxInspectResult::NotInstalled => Ok((
-                false,
-                "not installed".to_string(),
-                Some("not installed in current user profile".to_string()),
-            )),
-            appx::AppxInspectResult::Ambiguous(n) => Ok((
-                false,
-                "ambiguous".to_string(),
-                Some(format!("ambiguous package match ({n} packages)")),
-            )),
-            appx::AppxInspectResult::NonRemovable(full) => Ok((
-                false,
-                "non-removable".to_string(),
-                Some(format!("{full} is marked NonRemovable")),
-            )),
-            appx::AppxInspectResult::Removable { info, note } => {
-                let reinstall = action
-                    .reinstall_hint
+        Ok(format_app_inspect_result(action, appx::inspect_package(pkg)?))
+    }
+
+    fn inspect_app_removals(
+        &self,
+        actions: &[&Action],
+    ) -> Result<std::collections::HashMap<String, (bool, String, Option<String>)>, String> {
+        let names: Vec<&str> = actions
+            .iter()
+            .map(|a| {
+                a.package_id
                     .as_deref()
-                    .map(|h| format!("reinstall: {h}"));
-                let combined: Vec<String> = [note, reinstall].into_iter().flatten().collect();
-                let skip_or_note = if combined.is_empty() {
-                    None
-                } else {
-                    Some(combined.join("; "))
-                };
-                Ok((true, format!("installed ({})", info.package_full_name), skip_or_note))
-            }
+                    .ok_or_else(|| format!("missing package_id for '{}'", a.id))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut batch = appx::inspect_packages_batch(&names)?;
+        let mut out = std::collections::HashMap::with_capacity(actions.len());
+        for action in actions {
+            let pkg = action.package_id.as_deref().unwrap();
+            let res = batch
+                .remove(pkg)
+                .unwrap_or(appx::AppxInspectResult::NotInstalled);
+            out.insert(action.id.clone(), format_app_inspect_result(action, res));
         }
+        Ok(out)
     }
 }
 
@@ -213,6 +253,7 @@ mod win32 {
         pub hive: Hive,
         pub subkey: &'static str,
         pub value_name: &'static str,
+        pub conflict_value: Option<u32>,
     }
 
     pub struct RegSpec {
@@ -229,42 +270,50 @@ mod win32 {
             hive: Hive::Hklm,
             subkey: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
             value_name: "AllowTelemetry",
+            conflict_value: None,
         },
         PolicySpec {
             hive: Hive::Hkcu,
             subkey: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
             value_name: "AllowTelemetry",
+            conflict_value: None,
         },
     ];
     const POL_FEEDBACK: &[PolicySpec] = &[PolicySpec {
         hive: Hive::Hklm,
         subkey: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
         value_name: "DoNotShowFeedbackNotifications",
+        conflict_value: Some(1),
     }];
     const POL_TAILORED: &[PolicySpec] = &[PolicySpec {
         hive: Hive::Hklm,
         subkey: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
         value_name: "DisableTailoredExperiencesWithDiagnosticData",
+        conflict_value: Some(1),
     }];
     const POL_ADV_ID: &[PolicySpec] = &[PolicySpec {
         hive: Hive::Hklm,
         subkey: r"SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo",
         value_name: "DisabledByGroupPolicy",
+        conflict_value: Some(1),
     }];
     const POL_SOFT_LANDING: &[PolicySpec] = &[PolicySpec {
         hive: Hive::Hklm,
         subkey: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
         value_name: "DisableSoftLanding",
+        conflict_value: Some(1),
     }];
     const POL_CONSUMER: &[PolicySpec] = &[PolicySpec {
         hive: Hive::Hklm,
         subkey: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
         value_name: "DisableWindowsConsumerFeatures",
+        conflict_value: Some(1),
     }];
     const POL_SEARCH_HIGHLIGHTS: &[PolicySpec] = &[PolicySpec {
         hive: Hive::Hklm,
         subkey: r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
         value_name: "EnableDynamicContentInWSB",
+        conflict_value: Some(0),
     }];
 
     const PRIVACY_SPECS: &[RegSpec] = &[
@@ -397,12 +446,14 @@ mod win32 {
         for pol in policies {
             match read_dword_at(pol.hive, pol.subkey, pol.value_name) {
                 Ok(RegSnapshot::Dword { value }) => {
-                    return Ok(Some(format!(
-                        "{}\\{} [{}]={value}",
-                        pol.hive.label(),
-                        pol.subkey,
-                        pol.value_name
-                    )));
+                    if super::policy_value_conflicts(value, pol.conflict_value) {
+                        return Ok(Some(format!(
+                            "{}\\{} [{}]={value}",
+                            pol.hive.label(),
+                            pol.subkey,
+                            pol.value_name
+                        )));
+                    }
                 }
                 Ok(RegSnapshot::Absent) => {}
                 Err(e) => return Err(e),

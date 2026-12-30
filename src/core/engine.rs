@@ -34,6 +34,16 @@ pub trait StateBackend: SystemProbe {
             Some("app check not implemented".to_string()),
         ))
     }
+    fn inspect_app_removals(
+        &self,
+        actions: &[&Action],
+    ) -> Result<HashMap<String, (bool, String, Option<String>)>, String> {
+        let mut out = HashMap::with_capacity(actions.len());
+        for action in actions {
+            out.insert(action.id.clone(), self.inspect_app_removal(action)?);
+        }
+        Ok(out)
+    }
 }
 
 pub trait RunStorage {
@@ -72,6 +82,20 @@ fn action_map(catalog: &Catalog) -> HashMap<&str, &Action> {
 pub fn run_scan(backend: &dyn StateBackend, catalog: &Catalog) -> Result<ScanResult, String> {
     let system = backend.detect_system()?;
     let target_ok = system.is_supported_v1_target();
+    let app_actions: Vec<&Action> = if target_ok {
+        catalog
+            .actions
+            .iter()
+            .filter(|a| a.category == ActionCategory::AppRemoval && is_known_handler(&a.handler))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let batch_app_results = if app_actions.is_empty() {
+        Ok(HashMap::new())
+    } else {
+        backend.inspect_app_removals(&app_actions)
+    };
 
     let actions = catalog
         .actions
@@ -102,19 +126,28 @@ pub fn run_scan(backend: &dyn StateBackend, catalog: &Catalog) -> Result<ScanRes
                 };
             }
             if action.category == ActionCategory::AppRemoval {
-                return match backend.inspect_app_removal(action) {
-                    Ok((applicable, state, note)) => ActionScan {
-                        action_id: action.id.clone(),
-                        applicable,
-                        current_state: state,
-                        skip_reason: note,
-                        estimated_bytes: None,
+                return match &batch_app_results {
+                    Ok(map) => match map.get(&action.id) {
+                        Some((applicable, state, note)) => ActionScan {
+                            action_id: action.id.clone(),
+                            applicable: *applicable,
+                            current_state: state.clone(),
+                            skip_reason: note.clone(),
+                            estimated_bytes: None,
+                        },
+                        None => ActionScan {
+                            action_id: action.id.clone(),
+                            applicable: false,
+                            current_state: "error".to_string(),
+                            skip_reason: Some("missing batched app inspection result".to_string()),
+                            estimated_bytes: None,
+                        },
                     },
                     Err(err) => ActionScan {
                         action_id: action.id.clone(),
                         applicable: false,
                         current_state: "error".to_string(),
-                        skip_reason: Some(err),
+                        skip_reason: Some(err.clone()),
                         estimated_bytes: None,
                     },
                 };

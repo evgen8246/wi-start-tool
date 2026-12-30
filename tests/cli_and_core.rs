@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use wi_start_tool::cli::{
-    parse_args, run_with_deps, Command, EXIT_NON_INTERACTIVE, EXIT_OK, EXIT_USAGE,
+    parse_args, run_with_deps, Command, InstallArg, EXIT_NON_INTERACTIVE, EXIT_OK, EXIT_USAGE,
 };
 use wi_start_tool::core::{
     apply_installer_plan, apply_plan, build_installer_plan, build_plan, format_scan_human,
@@ -12,14 +12,14 @@ use wi_start_tool::core::{
     RunStorage, StateBackend, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
 };
 use wi_start_tool::platform::windows::appx::{
-    dependency_note, evaluate_matches, parse_appx_json, ps_single_quote, AppxInspectResult,
-    AppxPackageInfo,
+    dependency_note, evaluate_batch, evaluate_matches, parse_appx_json, ps_single_quote,
+    AppxInspectResult, AppxPackageInfo,
 };
 use wi_start_tool::platform::windows::cleanup::{
     clean_dir, estimate_dir, is_within_root, parse_dism_cleanup_recommended,
 };
 use wi_start_tool::platform::windows::installer::{interpret_exit_code, resolve_silent_args};
-use wi_start_tool::platform::windows::os_name_from_build;
+use wi_start_tool::platform::windows::{os_name_from_build, policy_value_conflicts};
 use wi_start_tool::storage::{load_embedded_catalog, parse_catalog, FileStorage};
 
 #[derive(Clone)]
@@ -788,4 +788,71 @@ fn installer_queue_silent_mode_hash_mismatch_failure_and_deferred_reboot() {
         EXIT_NON_INTERACTIVE
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn appx_batch_evaluation_and_policy_value_conflicts_and_per_file_install_args() {
+    let all = vec![AppxPackageInfo {
+        name: "Microsoft.GamingApp".into(),
+        package_full_name: "Microsoft.GamingApp_1_x64__8wekyb3d8bbwe".into(),
+        package_family_name: "Microsoft.GamingApp_8wekyb3d8bbwe".into(),
+        non_removable: false,
+    }];
+    let batch = evaluate_batch(&["Microsoft.GamingApp", "Microsoft.Copilot", "microsoft.gamingapp"], &all);
+    assert!(matches!(
+        batch.get("Microsoft.GamingApp"),
+        Some(AppxInspectResult::Removable { .. })
+    ));
+    assert_eq!(batch.get("Microsoft.Copilot"), Some(&AppxInspectResult::NotInstalled));
+    assert_eq!(batch.get("microsoft.gamingapp"), Some(&AppxInspectResult::NotInstalled));
+
+    assert!(policy_value_conflicts(1, Some(1)));
+    assert!(!policy_value_conflicts(0, Some(1)));
+    assert!(policy_value_conflicts(0, Some(0)));
+    assert!(!policy_value_conflicts(1, Some(0)));
+    assert!(policy_value_conflicts(0, None));
+    assert!(policy_value_conflicts(3, None));
+
+    let parsed = parse_args(
+        [
+            "install",
+            "--file",
+            "a.msi",
+            "--file",
+            "b.exe",
+            "--exe-args",
+            "/VERYSILENT /NORESTART",
+            "--requires-reboot-before",
+            "--file",
+            "c.exe",
+            "--exe-args",
+            "/S",
+        ]
+        .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(
+        parsed,
+        Command::Install {
+            items: vec![
+                InstallArg {
+                    path: "a.msi".into(),
+                    exe_args: vec![],
+                    requires_reboot_before: false,
+                },
+                InstallArg {
+                    path: "b.exe".into(),
+                    exe_args: vec!["/VERYSILENT".into(), "/NORESTART".into()],
+                    requires_reboot_before: true,
+                },
+                InstallArg {
+                    path: "c.exe".into(),
+                    exe_args: vec!["/S".into()],
+                    requires_reboot_before: false,
+                },
+            ],
+        }
+    );
+    assert!(parse_args(["install", "--exe-args", "/S", "--file", "a.exe"].map(String::from)).is_err());
+    assert!(parse_args(["install", "--requires-reboot-before", "--file", "a.exe"].map(String::from)).is_err());
 }

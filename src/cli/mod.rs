@@ -18,6 +18,13 @@ pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_NON_INTERACTIVE: u8 = 4;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallArg {
+    pub path: String,
+    pub exe_args: Vec<String>,
+    pub requires_reboot_before: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
@@ -37,9 +44,7 @@ pub enum Command {
         overwrite_conflicts: bool,
     },
     Install {
-        files: Vec<String>,
-        exe_args: Vec<String>,
-        requires_reboot_before: bool,
+        items: Vec<InstallArg>,
     },
 }
 
@@ -133,37 +138,43 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             })
         }
         "install" => {
-            let mut files = Vec::new();
-            let mut exe_args = Vec::new();
-            let mut requires_reboot_before = false;
+            let mut items: Vec<InstallArg> = Vec::new();
             while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--file" => {
                         let v = it
                             .next()
                             .ok_or_else(|| "flag '--file' requires a path value".to_string())?;
-                        files.push(v);
+                        items.push(InstallArg {
+                            path: v,
+                            exe_args: Vec::new(),
+                            requires_reboot_before: false,
+                        });
                     }
                     "--exe-args" => {
                         let v = it
                             .next()
                             .ok_or_else(|| "flag '--exe-args' requires arguments".to_string())?;
+                        let last = items
+                            .last_mut()
+                            .ok_or_else(|| "'--exe-args' must follow '--file <path>'".to_string())?;
                         for part in v.split_whitespace() {
-                            exe_args.push(part.to_string());
+                            last.exe_args.push(part.to_string());
                         }
                     }
-                    "--requires-reboot-before" => requires_reboot_before = true,
+                    "--requires-reboot-before" => {
+                        let last = items.last_mut().ok_or_else(|| {
+                            "'--requires-reboot-before' must follow '--file <path>'".to_string()
+                        })?;
+                        last.requires_reboot_before = true;
+                    }
                     other => return Err(format!("unknown flag '{other}'")),
                 }
             }
-            if files.is_empty() {
+            if items.is_empty() {
                 return Err("install requires at least one --file <path>".to_string());
             }
-            Ok(Command::Install {
-                files,
-                exe_args,
-                requires_reboot_before,
-            })
+            Ok(Command::Install { items })
         }
         other => Err(format!("unknown command '{other}'")),
     }
@@ -379,11 +390,7 @@ pub fn run_with_deps<I: IntoIterator<Item = String>>(
                 }
             }
         }
-        Command::Install {
-            files,
-            exe_args,
-            requires_reboot_before,
-        } => {
+        Command::Install { items } => {
             let system = match backend.detect_system() {
                 Ok(s) => s,
                 Err(e) => {
@@ -391,12 +398,12 @@ pub fn run_with_deps<I: IntoIterator<Item = String>>(
                     return EXIT_ERROR;
                 }
             };
-            let requests: Vec<InstallerRequest> = files
+            let requests: Vec<InstallerRequest> = items
                 .into_iter()
-                .map(|path| InstallerRequest {
-                    path,
-                    args: exe_args.clone(),
-                    requires_reboot_before,
+                .map(|item| InstallerRequest {
+                    path: item.path,
+                    args: item.exe_args,
+                    requires_reboot_before: item.requires_reboot_before,
                 })
                 .collect();
             let installer_backend = WindowsInstallerBackend;

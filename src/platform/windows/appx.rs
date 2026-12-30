@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -158,6 +159,63 @@ pub fn dependency_note(package_name: &str) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+pub fn query_current_user_packages_batch(
+    exact_names: &[&str],
+) -> Result<Vec<AppxPackageInfo>, String> {
+    if exact_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = exact_names
+        .iter()
+        .map(|n| ps_single_quote(n))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "$names = @({list}); Get-AppxPackage | Where-Object {{ $names -ccontains $_.Name }} | Select-Object Name,PackageFullName,PackageFamilyName,NonRemovable | ConvertTo-Json -Compress"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("failed to run powershell.exe: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Get-AppxPackage batch failed: {}", stderr.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_appx_json(&stdout)
+}
+
+pub fn evaluate_batch(
+    exact_names: &[&str],
+    all_packages: &[AppxPackageInfo],
+) -> HashMap<String, AppxInspectResult> {
+    let mut results = HashMap::with_capacity(exact_names.len());
+    for &name in exact_names {
+        let matches: Vec<AppxPackageInfo> = all_packages
+            .iter()
+            .filter(|p| p.name == name)
+            .cloned()
+            .collect();
+        let (data_note, dep_note) = if matches.len() == 1 {
+            (
+                local_data_note(&matches[0].name, &matches[0].package_family_name),
+                dependency_note(&matches[0].name),
+            )
+        } else {
+            (None, None)
+        };
+        results.insert(name.to_string(), evaluate_matches(&matches, data_note, dep_note));
+    }
+    results
+}
+
+pub fn inspect_packages_batch(
+    exact_names: &[&str],
+) -> Result<HashMap<String, AppxInspectResult>, String> {
+    let all = query_current_user_packages_batch(exact_names)?;
+    Ok(evaluate_batch(exact_names, &all))
 }
 
 pub fn inspect_package(exact_name: &str) -> Result<AppxInspectResult, String> {
