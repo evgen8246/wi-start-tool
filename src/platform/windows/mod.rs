@@ -2,6 +2,7 @@ use crate::core::{Action, ActionCategory, RegSnapshot, StateBackend, SystemInfo,
 
 pub mod appx;
 pub mod cleanup;
+pub mod installer;
 
 pub struct WindowsProbe;
 

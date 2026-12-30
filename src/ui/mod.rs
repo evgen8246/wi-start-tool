@@ -3,9 +3,13 @@ use std::collections::HashSet;
 use eframe::egui;
 
 use crate::core::{
-    apply_plan, build_plan, format_log_human, format_plan_human, format_scan_human,
-    irreversible_items, rollback_log, run_scan, Catalog, Confirmations, Plan, RunLog, RunStorage,
-    ScanResult,
+    apply_installer_plan, apply_plan, build_installer_plan, build_plan,
+    format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
+    irreversible_items, rollback_log, run_scan, Catalog, Confirmations, InstallerRequest, Plan,
+    RunLog, RunStorage, ScanResult,
+};
+use crate::platform::windows::installer::{
+    interpret_exit_code, resolve_silent_args, WindowsInstallerBackend,
 };
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, FileStorage};
@@ -39,6 +43,12 @@ struct AppState {
     last_log: Option<RunLog>,
     log_text: String,
     interrupted_count: usize,
+    installer_path_input: String,
+    installer_args_input: String,
+    installer_defer_reboot: bool,
+    installer_requests: Vec<InstallerRequest>,
+    installer_plan: Option<(Plan, Vec<(String, String)>)>,
+    installer_confirmed: bool,
     status: String,
 }
 
@@ -58,6 +68,12 @@ impl AppState {
             last_log: None,
             log_text: String::new(),
             interrupted_count: 0,
+            installer_path_input: String::new(),
+            installer_args_input: String::new(),
+            installer_defer_reboot: false,
+            installer_requests: Vec::new(),
+            installer_plan: None,
+            installer_confirmed: false,
             status: String::new(),
         };
         app.refresh();
@@ -169,6 +185,59 @@ impl AppState {
             }
         }
     }
+
+    fn build_queue_plan(&mut self) {
+        let Some(scan) = &self.scan else {
+            self.status = "Сначала выполните сканирование.".to_string();
+            return;
+        };
+        match build_installer_plan(
+            &WindowsInstallerBackend,
+            &scan.system,
+            &self.installer_requests,
+            |p, args| resolve_silent_args(p, args).map(|(_, a)| a),
+        ) {
+            Ok(pair) => {
+                self.installer_plan = Some(pair);
+                self.installer_confirmed = false;
+                self.status = "Очередь установки подготовлена. Подтвердите запуск.".to_string();
+            }
+            Err(err) => {
+                self.status = format!("Ошибка очереди установки: {err}");
+            }
+        }
+    }
+
+    fn run_queue_plan(&mut self) {
+        let (Some(scan), Some(storage), Some((plan, _))) =
+            (&self.scan, &self.storage, &self.installer_plan)
+        else {
+            self.status = "Нет подготовленной очереди установки.".to_string();
+            return;
+        };
+        match apply_installer_plan(
+            &WindowsInstallerBackend,
+            storage,
+            &scan.system,
+            plan,
+            self.installer_confirmed,
+            interpret_exit_code,
+        ) {
+            Ok((log, reboot_needed)) => {
+                self.log_text = format_log_human(&log);
+                self.installer_plan = None;
+                self.installer_confirmed = false;
+                self.status = if reboot_needed {
+                    "Установка завершена. Требуется перезагрузка.".to_string()
+                } else {
+                    "Установка завершена.".to_string()
+                };
+            }
+            Err(err) => {
+                self.status = format!("Ошибка установки: {err}");
+            }
+        }
+    }
 }
 
 impl eframe::App for AppState {
@@ -270,6 +339,75 @@ impl eframe::App for AppState {
                         .clicked()
                     {
                         self.execute_plan();
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.strong("Пакетная тихая установка (MSI / EXE):");
+                ui.horizontal(|ui| {
+                    ui.label("Файл:");
+                    ui.text_edit_singleline(&mut self.installer_path_input);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Аргументы EXE:");
+                    ui.text_edit_singleline(&mut self.installer_args_input);
+                    ui.checkbox(&mut self.installer_defer_reboot, "Отложить при перезагрузке");
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.installer_path_input.trim().is_empty(),
+                            egui::Button::new("Добавить пакет"),
+                        )
+                        .clicked()
+                    {
+                        let args: Vec<String> = self
+                            .installer_args_input
+                            .split_whitespace()
+                            .map(String::from)
+                            .collect();
+                        self.installer_requests.push(InstallerRequest {
+                            path: self.installer_path_input.trim().to_string(),
+                            args,
+                            requires_reboot_before: self.installer_defer_reboot,
+                        });
+                        self.installer_path_input.clear();
+                        self.installer_args_input.clear();
+                        self.installer_defer_reboot = false;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.installer_requests.is_empty(),
+                            egui::Button::new("Построить очередь"),
+                        )
+                        .clicked()
+                    {
+                        self.build_queue_plan();
+                    }
+                });
+                if let Some((plan, skipped)) = &self.installer_plan {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format_installer_plan_human(plan, skipped))
+                                .monospace(),
+                        )
+                        .selectable(true),
+                    );
+                    if !plan.items.is_empty() {
+                        ui.checkbox(
+                            &mut self.installer_confirmed,
+                            "Подтверждаю запуск очереди установки",
+                        );
+                        if ui
+                            .add_enabled(
+                                self.installer_confirmed,
+                                egui::Button::new("Запустить очередь"),
+                            )
+                            .clicked()
+                        {
+                            self.run_queue_plan();
+                        }
                     }
                 }
 

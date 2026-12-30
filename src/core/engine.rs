@@ -245,6 +245,7 @@ pub fn build_plan(
             installer_sha256: None,
             publisher: None,
             args: Vec::new(),
+            requires_reboot_before: false,
         });
     }
 
@@ -681,6 +682,254 @@ pub fn format_plan_human(plan: &Plan) -> String {
             "\n- #{}: {} | state={} | admin={} | {:?}",
             item.order, item.action_id, item.observed_state, item.requires_admin, item.reversibility
         ));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerRequest {
+    pub path: String,
+    pub args: Vec<String>,
+    pub requires_reboot_before: bool,
+}
+
+pub trait InstallerBackend {
+    fn inspect_file(&self, path: &str) -> Result<(String, Option<String>), String>;
+    fn execute(&self, path: &str, args: &[String]) -> Result<i32, String>;
+}
+
+/// Builds an ordered batch installer plan, skipping files with missing path or unknown silent mode.
+pub fn build_installer_plan<F>(
+    backend: &dyn InstallerBackend,
+    system: &SystemInfo,
+    requests: &[InstallerRequest],
+    resolve_args: F,
+) -> Result<(Plan, Vec<(String, String)>), String>
+where
+    F: Fn(&std::path::Path, &[String]) -> Result<Vec<String>, String>,
+{
+    if requests.is_empty() {
+        return Err("no installer files provided".to_string());
+    }
+    let mut items = Vec::new();
+    let mut skipped = Vec::new();
+    for req in requests {
+        let path = std::path::Path::new(&req.path);
+        let args = match resolve_args(path, &req.args) {
+            Ok(a) => a,
+            Err(reason) => {
+                skipped.push((req.path.clone(), reason));
+                continue;
+            }
+        };
+        let (sha256, publisher) = match backend.inspect_file(&req.path) {
+            Ok(info) => info,
+            Err(reason) => {
+                skipped.push((req.path.clone(), reason));
+                continue;
+            }
+        };
+        items.push(PlanItem {
+            action_id: format!("install:{}", req.path),
+            order: items.len() as u32,
+            observed_state: "ready".to_string(),
+            requires_admin: true,
+            reversibility: Reversibility::Irreversible,
+            installer_path: Some(req.path.clone()),
+            installer_sha256: Some(sha256),
+            publisher,
+            args,
+            requires_reboot_before: req.requires_reboot_before,
+        });
+    }
+    Ok((
+        Plan {
+            schema_version: PLAN_SCHEMA_VERSION,
+            catalog_version: 1,
+            plan_id: generate_plan_id(),
+            target_build: system.full_build(),
+            target_user_sid: system.user_sid.clone(),
+            items,
+        },
+        skipped,
+    ))
+}
+
+/// Runs the confirmed installer queue sequentially.
+/// Continues independent packages on failure; defers packages needing reboot before start.
+/// Returns `(RunLog, reboot_recommended)`.
+pub fn apply_installer_plan<F>(
+    backend: &dyn InstallerBackend,
+    storage: &dyn RunStorage,
+    system: &SystemInfo,
+    plan: &Plan,
+    plan_confirmed: bool,
+    interpret_exit: F,
+) -> Result<(RunLog, bool), String>
+where
+    F: Fn(i32) -> (bool, bool),
+{
+    let _lock = storage.acquire_lock()?;
+    if plan.target_build != system.full_build() {
+        return Err(format!(
+            "stale plan: built for Windows build {}, current is {}",
+            plan.target_build,
+            system.full_build()
+        ));
+    }
+    if plan.target_user_sid != system.user_sid {
+        return Err(format!(
+            "user SID mismatch: plan targets {}, current is {}",
+            plan.target_user_sid, system.user_sid
+        ));
+    }
+    if !plan_confirmed {
+        return Err("installer queue cancelled: plan was not confirmed".to_string());
+    }
+
+    let mut log = RunLog {
+        schema_version: RUN_LOG_SCHEMA_VERSION,
+        plan_id: plan.plan_id.clone(),
+        started_at_unix: unix_now(),
+        finished_at_unix: None,
+        operations: Vec::with_capacity(plan.items.len()),
+    };
+    storage.save_log(&log)?;
+
+    let mut reboot_pending = false;
+    for item in &plan.items {
+        let Some(path) = item.installer_path.as_deref() else {
+            log.operations.push(OperationResult {
+                action_id: item.action_id.clone(),
+                status: OperationStatus::Skipped,
+                reason: Some("missing installer_path".to_string()),
+                exit_code: None,
+                reboot_required: false,
+                previous_value: None,
+                verified_state: None,
+            });
+            storage.save_log(&log)?;
+            continue;
+        };
+
+        if item.requires_reboot_before && reboot_pending {
+            log.operations.push(OperationResult {
+                action_id: item.action_id.clone(),
+                status: OperationStatus::DeferredReboot,
+                reason: Some("deferred: reboot required before starting this package".to_string()),
+                exit_code: None,
+                reboot_required: true,
+                previous_value: None,
+                verified_state: None,
+            });
+            storage.save_log(&log)?;
+            continue;
+        }
+
+        let (current_sha, _) = match backend.inspect_file(path) {
+            Ok(info) => info,
+            Err(err) => {
+                log.operations.push(OperationResult {
+                    action_id: item.action_id.clone(),
+                    status: OperationStatus::Skipped,
+                    reason: Some(format!("pre-launch check failed: {err}")),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: None,
+                });
+                storage.save_log(&log)?;
+                continue;
+            }
+        };
+
+        if let Some(expected) = item.installer_sha256.as_deref() {
+            if !expected.eq_ignore_ascii_case(&current_sha) {
+                log.operations.push(OperationResult {
+                    action_id: item.action_id.clone(),
+                    status: OperationStatus::Skipped,
+                    reason: Some("file identity mismatch: file changed after planning".to_string()),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: None,
+                });
+                storage.save_log(&log)?;
+                continue;
+            }
+        }
+
+        match backend.execute(path, &item.args) {
+            Ok(code) => {
+                let (ok, needs_reboot) = interpret_exit(code);
+                if needs_reboot {
+                    reboot_pending = true;
+                }
+                log.operations.push(OperationResult {
+                    action_id: item.action_id.clone(),
+                    status: if ok {
+                        OperationStatus::Applied
+                    } else {
+                        OperationStatus::Failed
+                    },
+                    reason: if needs_reboot {
+                        Some("reboot required after installation".to_string())
+                    } else if !ok {
+                        Some(format!("installer exited with code {code}"))
+                    } else {
+                        None
+                    },
+                    exit_code: Some(code),
+                    reboot_required: needs_reboot,
+                    previous_value: None,
+                    verified_state: None,
+                });
+            }
+            Err(err) => {
+                log.operations.push(OperationResult {
+                    action_id: item.action_id.clone(),
+                    status: OperationStatus::Failed,
+                    reason: Some(err),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: None,
+                });
+            }
+        }
+        storage.save_log(&log)?;
+    }
+
+    log.finished_at_unix = Some(unix_now());
+    storage.save_log(&log)?;
+    Ok((log, reboot_pending))
+}
+
+pub fn format_installer_plan_human(plan: &Plan, skipped: &[(String, String)]) -> String {
+    let mut out = format!(
+        "Installer Queue {} (build {}, SID {}):",
+        plan.plan_id, plan.target_build, plan.target_user_sid
+    );
+    for item in &plan.items {
+        let publisher = item.publisher.as_deref().unwrap_or("unsigned/unknown");
+        let sha = item
+            .installer_sha256
+            .as_deref()
+            .map(|h| &h[..h.len().min(12)])
+            .unwrap_or("none");
+        out.push_str(&format!(
+            "\n- #{}: {} | publisher={} | sha256={}... | admin={} | args={:?} | defer_on_reboot={}",
+            item.order,
+            item.installer_path.as_deref().unwrap_or("?"),
+            publisher,
+            sha,
+            item.requires_admin,
+            item.args,
+            item.requires_reboot_before
+        ));
+    }
+    for (path, reason) in skipped {
+        out.push_str(&format!("\n- SKIPPED {}: {reason}", path));
     }
     out
 }

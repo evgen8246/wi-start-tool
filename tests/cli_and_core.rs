@@ -6,9 +6,10 @@ use wi_start_tool::cli::{
     parse_args, run_with_deps, Command, EXIT_NON_INTERACTIVE, EXIT_OK, EXIT_USAGE,
 };
 use wi_start_tool::core::{
-    apply_plan, build_plan, format_scan_human, rollback_log, run_scan, Action, ActionCategory,
-    ActionScope, Catalog, Confirmations, OperationStatus, Plan, RegSnapshot, Reversibility,
-    RunLog, RunStorage, StateBackend, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
+    apply_installer_plan, apply_plan, build_installer_plan, build_plan, format_scan_human,
+    rollback_log, run_scan, Action, ActionCategory, ActionScope, Catalog, Confirmations,
+    InstallerBackend, InstallerRequest, OperationStatus, Plan, RegSnapshot, Reversibility, RunLog,
+    RunStorage, StateBackend, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
 };
 use wi_start_tool::platform::windows::appx::{
     dependency_note, evaluate_matches, parse_appx_json, ps_single_quote, AppxInspectResult,
@@ -17,6 +18,7 @@ use wi_start_tool::platform::windows::appx::{
 use wi_start_tool::platform::windows::cleanup::{
     clean_dir, estimate_dir, is_within_root, parse_dism_cleanup_recommended,
 };
+use wi_start_tool::platform::windows::installer::{interpret_exit_code, resolve_silent_args};
 use wi_start_tool::platform::windows::os_name_from_build;
 use wi_start_tool::storage::{load_embedded_catalog, parse_catalog, FileStorage};
 
@@ -669,4 +671,121 @@ fn appx_matching_escaping_and_xbox_preservation() {
         .iter()
         .filter(|a| a.category == ActionCategory::AppRemoval)
         .all(|a| a.scope == ActionScope::CurrentUser && a.reversibility == Reversibility::ReinstallOnly));
+}
+
+struct MockInstallerBackend {
+    hashes: Rc<RefCell<HashMap<String, String>>>,
+    codes: Rc<RefCell<HashMap<String, i32>>>,
+}
+
+impl InstallerBackend for MockInstallerBackend {
+    fn inspect_file(&self, path: &str) -> Result<(String, Option<String>), String> {
+        self.hashes
+            .borrow()
+            .get(path)
+            .cloned()
+            .map(|h| (h, Some("CN=Test Publisher".into())))
+            .ok_or_else(|| format!("missing file: {path}"))
+    }
+
+    fn execute(&self, path: &str, _args: &[String]) -> Result<i32, String> {
+        Ok(*self.codes.borrow().get(path).unwrap_or(&0))
+    }
+}
+
+#[test]
+fn installer_queue_silent_mode_hash_mismatch_failure_and_deferred_reboot() {
+    let sys = sample_win11_pro();
+    let hashes = Rc::new(RefCell::new(HashMap::from([
+        ("a.msi".into(), "11".repeat(32)),
+        ("b.exe".into(), "22".repeat(32)),
+        ("c.msi".into(), "33".repeat(32)),
+        ("d.msi".into(), "44".repeat(32)),
+        ("e.msi".into(), "55".repeat(32)),
+    ])));
+    let codes = Rc::new(RefCell::new(HashMap::from([
+        ("a.msi".into(), 1603), // fails; queue must continue
+        ("c.msi".into(), 3010), // succeeds, sets reboot_pending
+        ("d.msi".into(), 0),    // independent; runs even while reboot pending
+        ("e.msi".into(), 0),    // requires_reboot_before; must be deferred
+    ])));
+    let backend = MockInstallerBackend {
+        hashes: hashes.clone(),
+        codes,
+    };
+    let storage = MemoryStorage::new(None);
+
+    let requests = vec![
+        InstallerRequest {
+            path: "a.msi".into(),
+            args: vec![],
+            requires_reboot_before: false,
+        },
+        InstallerRequest {
+            path: "unknown.exe".into(),
+            args: vec![],
+            requires_reboot_before: false,
+        },
+        InstallerRequest {
+            path: "b.exe".into(),
+            args: vec!["/VERYSILENT".into()],
+            requires_reboot_before: false,
+        },
+        InstallerRequest {
+            path: "c.msi".into(),
+            args: vec![],
+            requires_reboot_before: false,
+        },
+        InstallerRequest {
+            path: "d.msi".into(),
+            args: vec![],
+            requires_reboot_before: false,
+        },
+        InstallerRequest {
+            path: "e.msi".into(),
+            args: vec![],
+            requires_reboot_before: true,
+        },
+    ];
+
+    let (plan, skipped) = build_installer_plan(&backend, &sys, &requests, |p, args| {
+        resolve_silent_args(p, args).map(|(_, a)| a)
+    })
+    .unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, "unknown.exe");
+    assert!(skipped[0].1.contains("unknown silent mode"));
+    assert_eq!(plan.items.len(), 5);
+    assert!(plan.items[0].args.contains(&"/norestart".to_string()));
+
+    // Simulate file tampering after planning for b.exe.
+    hashes.borrow_mut().insert("b.exe".into(), "ff".repeat(32));
+
+    let (log, reboot_needed) =
+        apply_installer_plan(&backend, &storage, &sys, &plan, true, interpret_exit_code).unwrap();
+    assert!(reboot_needed);
+    assert_eq!(log.operations[0].status, OperationStatus::Failed); // a.msi (1603)
+    assert_eq!(log.operations[0].exit_code, Some(1603));
+    assert_eq!(log.operations[1].status, OperationStatus::Skipped); // b.exe hash mismatch
+    assert!(log.operations[1].reason.as_deref().unwrap().contains("changed after planning"));
+    assert_eq!(log.operations[2].status, OperationStatus::Applied); // c.msi (3010)
+    assert!(log.operations[2].reboot_required);
+    assert_eq!(log.operations[3].status, OperationStatus::Applied); // d.msi (independent)
+    assert_eq!(log.operations[4].status, OperationStatus::DeferredReboot); // e.msi deferred
+
+    // Non-interactive guard for install command.
+    let dir = std::env::temp_dir().join(format!("wi-start-tool-inst-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let fs_storage = FileStorage::new(dir.clone());
+    let mock_state = MockBackend::new(sys, RegSnapshot::Absent);
+    assert_eq!(
+        run_with_deps(
+            ["install", "--file", "a.msi"].map(String::from),
+            &mock_state,
+            &fs_storage,
+            false
+        ),
+        EXIT_NON_INTERACTIVE
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

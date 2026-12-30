@@ -2,8 +2,13 @@ use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 use crate::core::{
-    apply_plan, build_plan, format_log_human, format_plan_human, format_scan_human,
-    irreversible_items, rollback_log, run_scan, Confirmations, RunStorage, StateBackend,
+    apply_installer_plan, apply_plan, build_installer_plan, build_plan,
+    format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
+    irreversible_items, rollback_log, run_scan, Confirmations, InstallerRequest, RunStorage,
+    StateBackend,
+};
+use crate::platform::windows::installer::{
+    interpret_exit_code, resolve_silent_args, WindowsInstallerBackend,
 };
 use crate::platform::windows::WindowsProbe;
 use crate::storage::{load_embedded_catalog, write_atomic, FileStorage};
@@ -30,6 +35,11 @@ pub enum Command {
     Rollback {
         log_path: String,
         overwrite_conflicts: bool,
+    },
+    Install {
+        files: Vec<String>,
+        exe_args: Vec<String>,
+        requires_reboot_before: bool,
     },
 }
 
@@ -120,6 +130,39 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             Ok(Command::Rollback {
                 log_path,
                 overwrite_conflicts,
+            })
+        }
+        "install" => {
+            let mut files = Vec::new();
+            let mut exe_args = Vec::new();
+            let mut requires_reboot_before = false;
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--file" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| "flag '--file' requires a path value".to_string())?;
+                        files.push(v);
+                    }
+                    "--exe-args" => {
+                        let v = it
+                            .next()
+                            .ok_or_else(|| "flag '--exe-args' requires arguments".to_string())?;
+                        for part in v.split_whitespace() {
+                            exe_args.push(part.to_string());
+                        }
+                    }
+                    "--requires-reboot-before" => requires_reboot_before = true,
+                    other => return Err(format!("unknown flag '{other}'")),
+                }
+            }
+            if files.is_empty() {
+                return Err("install requires at least one --file <path>".to_string());
+            }
+            Ok(Command::Install {
+                files,
+                exe_args,
+                requires_reboot_before,
             })
         }
         other => Err(format!("unknown command '{other}'")),
@@ -238,8 +281,10 @@ pub fn run_with_deps<I: IntoIterator<Item = String>>(
             }
             EXIT_OK
         }
-        Command::Apply { .. } | Command::Rollback { .. } if !is_interactive => {
-            eprintln!("error: apply and rollback require an interactive terminal");
+        Command::Apply { .. } | Command::Rollback { .. } | Command::Install { .. }
+            if !is_interactive =>
+        {
+            eprintln!("error: apply, rollback, and install require an interactive terminal");
             EXIT_NON_INTERACTIVE
         }
         Command::Apply { plan_path } => {
@@ -334,6 +379,70 @@ pub fn run_with_deps<I: IntoIterator<Item = String>>(
                 }
             }
         }
+        Command::Install {
+            files,
+            exe_args,
+            requires_reboot_before,
+        } => {
+            let system = match backend.detect_system() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_ERROR;
+                }
+            };
+            let requests: Vec<InstallerRequest> = files
+                .into_iter()
+                .map(|path| InstallerRequest {
+                    path,
+                    args: exe_args.clone(),
+                    requires_reboot_before,
+                })
+                .collect();
+            let installer_backend = WindowsInstallerBackend;
+            let (plan, skipped) = match build_installer_plan(
+                &installer_backend,
+                &system,
+                &requests,
+                |p, args| resolve_silent_args(p, args).map(|(_, a)| a),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_ERROR;
+                }
+            };
+            println!("{}", format_installer_plan_human(&plan, &skipped));
+            if plan.items.is_empty() {
+                println!("No runnable installers in queue.");
+                return EXIT_OK;
+            }
+            if !prompt_yes_no("Run this installation queue? [y/N]: ") {
+                println!("Cancelled.");
+                return EXIT_OK;
+            }
+            match apply_installer_plan(
+                &installer_backend,
+                storage,
+                &system,
+                &plan,
+                true,
+                interpret_exit_code,
+            ) {
+                Ok((log, reboot_recommended)) => {
+                    println!("{}", format_log_human(&log));
+                    println!("Saved log: {}", storage.log_path(&log.plan_id).display());
+                    if reboot_recommended {
+                        println!("NOTE: A reboot is required to complete one or more installations.");
+                    }
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    EXIT_ERROR
+                }
+            }
+        }
     }
 }
 
@@ -356,6 +465,7 @@ USAGE:
   wi-start-tool plan --select <id1,id2> [--out <p>] [--json] Build execution plan
   wi-start-tool apply --plan <path>                          Apply confirmed plan (interactive only)
   wi-start-tool rollback --log <path> [--overwrite-conflicts] Rollback settings (interactive only)
+  wi-start-tool install --file <p> [--exe-args \"<a>\"] [--requires-reboot-before] Batch silent install (interactive only)
   wi-start-tool --help                                       Show this help
 
 EXIT CODES:
