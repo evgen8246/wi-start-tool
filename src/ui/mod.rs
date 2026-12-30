@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use eframe::egui;
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::core::{
     apply_installer_plan, apply_plan, build_installer_plan, build_plan,
     format_installer_plan_human, format_log_human, format_plan_human, format_scan_human,
-    irreversible_items, rollback_log, run_scan, Catalog, Confirmations, InstallerRequest, Plan,
-    RunLog, RunStorage, ScanResult,
+    irreversible_items, rollback_log, run_scan, Action, ActionCategory, Catalog, Confirmations,
+    InstallerRequest, Plan, RunLog, RunStorage, ScanResult,
 };
 use crate::platform::windows::installer::{
     interpret_exit_code, request_system_reboot, resolve_silent_args, WindowsInstallerBackend,
@@ -20,7 +20,8 @@ pub fn run() -> Result<(), String> {
             renderer,
             viewport: egui::ViewportBuilder::default()
                 .with_title("wi-start-tool (v1)")
-                .with_inner_size([720.0, 520.0]),
+                .with_inner_size([1080.0, 700.0])
+                .with_min_inner_size([820.0, 560.0]),
             ..Default::default()
         };
         eframe::run_native(
@@ -40,7 +41,93 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    All,
+    Privacy,
+    Cleanup,
+    Apps,
+    Installers,
+    Log,
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color32,
+    card: Color32,
+    card_muted: Color32,
+    border: Color32,
+    text: Color32,
+    text_muted: Color32,
+    chip_bg: Color32,
+    chip_active_bg: Color32,
+    chip_active_fg: Color32,
+    accent_privacy: Color32,
+    accent_cleanup: Color32,
+    accent_apps: Color32,
+    cta_bg: Color32,
+    cta_fg: Color32,
+    cta_secondary_bg: Color32,
+    cta_secondary_fg: Color32,
+    warn_bg: Color32,
+    warn_fg: Color32,
+    ok_bg: Color32,
+    ok_fg: Color32,
+    dark: bool,
+}
+
+const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(235, 231, 250),             // soft lavender canvas
+    card: Color32::from_rgb(255, 255, 255),           // crisp white card
+    card_muted: Color32::from_rgb(245, 243, 252),     // subtle muted row
+    border: Color32::from_rgb(220, 214, 240),
+    text: Color32::from_rgb(31, 22, 56),              // deep plum ink
+    text_muted: Color32::from_rgb(104, 96, 130),
+    chip_bg: Color32::from_rgb(255, 255, 255),
+    chip_active_bg: Color32::from_rgb(39, 23, 70),    // deep plum active pill
+    chip_active_fg: Color32::WHITE,
+    accent_privacy: Color32::from_rgb(184, 206, 255), // soft periwinkle
+    accent_cleanup: Color32::from_rgb(249, 174, 128), // warm peach
+    accent_apps: Color32::from_rgb(156, 218, 220),    // pastel aqua
+    cta_bg: Color32::from_rgb(245, 164, 98),          // warm orange button
+    cta_fg: Color32::from_rgb(31, 22, 56),
+    cta_secondary_bg: Color32::from_rgb(39, 23, 70),  // deep plum button
+    cta_secondary_fg: Color32::WHITE,
+    warn_bg: Color32::from_rgb(255, 239, 214),
+    warn_fg: Color32::from_rgb(138, 72, 12),
+    ok_bg: Color32::from_rgb(222, 245, 231),
+    ok_fg: Color32::from_rgb(24, 102, 58),
+    dark: false,
+};
+
+const DARK: Palette = Palette {
+    bg: Color32::from_rgb(14, 38, 39),                // deep forest teal canvas
+    card: Color32::from_rgb(22, 54, 56),              // elevated teal card
+    card_muted: Color32::from_rgb(18, 45, 47),
+    border: Color32::from_rgb(42, 82, 84),
+    text: Color32::from_rgb(240, 244, 241),
+    text_muted: Color32::from_rgb(156, 184, 182),
+    chip_bg: Color32::from_rgb(24, 59, 61),
+    chip_active_bg: Color32::from_rgb(246, 239, 226), // warm cream active pill
+    chip_active_fg: Color32::from_rgb(14, 38, 39),
+    accent_privacy: Color32::from_rgb(196, 181, 248), // soft lavender card
+    accent_cleanup: Color32::from_rgb(248, 176, 136), // warm peach card
+    accent_apps: Color32::from_rgb(172, 218, 224),    // soft teal card
+    cta_bg: Color32::from_rgb(248, 176, 136),
+    cta_fg: Color32::from_rgb(14, 38, 39),
+    cta_secondary_bg: Color32::from_rgb(246, 239, 226),
+    cta_secondary_fg: Color32::from_rgb(14, 38, 39),
+    warn_bg: Color32::from_rgb(74, 50, 24),
+    warn_fg: Color32::from_rgb(252, 212, 148),
+    ok_bg: Color32::from_rgb(24, 72, 58),
+    ok_fg: Color32::from_rgb(158, 236, 194),
+    dark: true,
+};
+
 struct AppState {
+    dark_mode: bool,
+    tab: Tab,
+    search: String,
     catalog: Option<Catalog>,
     storage: Option<FileStorage>,
     scan: Option<ScanResult>,
@@ -69,6 +156,9 @@ impl AppState {
     fn new() -> Self {
         let storage = FileStorage::default_user_storage().ok();
         let mut app = Self {
+            dark_mode: false,
+            tab: Tab::All,
+            search: String::new(),
             catalog: None,
             storage,
             scan: None,
@@ -94,6 +184,14 @@ impl AppState {
         };
         app.refresh();
         app
+    }
+
+    fn palette(&self) -> Palette {
+        if self.dark_mode {
+            DARK
+        } else {
+            LIGHT
+        }
     }
 
     fn refresh(&mut self) {
@@ -173,7 +271,10 @@ impl AppState {
         ) {
             Ok(log) => {
                 self.log_text = format_log_human(&log);
-                self.last_log = self.storage.as_ref().and_then(|s| s.latest_applied_log().ok().flatten());
+                self.last_log = self
+                    .storage
+                    .as_ref()
+                    .and_then(|s| s.latest_applied_log().ok().flatten());
                 self.rollback_confirmed = false;
                 self.plan = None;
                 self.plan_confirmed = false;
@@ -261,28 +362,152 @@ impl AppState {
     }
 }
 
-impl eframe::App for AppState {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("wi-start-tool — v1");
-            ui.add_space(4.0);
+fn apply_visuals(ctx: &egui::Context, p: Palette) {
+    let mut visuals = if p.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.card;
+    visuals.faint_bg_color = p.card_muted;
+    visuals.extreme_bg_color = p.card;
+    visuals.override_text_color = Some(p.text);
+    visuals.widgets.noninteractive.bg_fill = p.card;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.inactive.bg_fill = p.chip_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+    visuals.widgets.active.corner_radius = CornerRadius::same(10);
+    ctx.set_visuals(visuals);
+}
 
-            if self.interrupted_count > 0 {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    format!(
-                        "Обнаружены незавершённые запуски: {}. Повторите сканирование и проверьте состояние.",
-                        self.interrupted_count
-                    ),
-                );
+fn card_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(14))
+}
+
+fn pastel_card(fill: Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(14))
+}
+
+fn pill_button(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32, enabled: bool) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).color(fg).strong())
+        .fill(if enabled { bg } else { bg.gamma_multiply(0.45) })
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(18))
+        .min_size(Vec2::new(0.0, 32.0));
+    ui.add_enabled(enabled, btn)
+}
+
+fn chip_button(ui: &mut egui::Ui, p: Palette, label: &str, active: bool) -> egui::Response {
+    let (bg, fg, stroke) = if active {
+        (p.chip_active_bg, p.chip_active_fg, Stroke::NONE)
+    } else {
+        (p.chip_bg, p.text, Stroke::new(1.0, p.border))
+    };
+    let btn = egui::Button::new(RichText::new(label).color(fg).size(12.5).strong())
+        .fill(bg)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(16))
+        .min_size(Vec2::new(0.0, 28.0));
+    ui.add(btn)
+}
+
+fn fmt_mb(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.2} ГБ", mb / 1024.0)
+    } else {
+        format!("{:.0} МБ", mb)
+    }
+}
+
+fn category_accent(p: Palette, cat: &ActionCategory) -> (Color32, &'static str) {
+    match cat {
+        ActionCategory::Privacy => (p.accent_privacy, "P"),
+        ActionCategory::Cleanup => (p.accent_cleanup, "C"),
+        ActionCategory::AppRemoval => (p.accent_apps, "A"),
+        ActionCategory::Installer => (p.accent_cleanup, "I"),
+    }
+}
+
+impl AppState {
+    fn render_top_bar(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            // App badge tile
+            egui::Frame::new()
+                .fill(p.accent_cleanup)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("W")
+                            .color(Color32::from_rgb(31, 22, 56))
+                            .strong()
+                            .size(16.0),
+                    );
+                });
+            ui.label(RichText::new("wi-start-tool").strong().size(19.0).color(p.text));
+
+            if let Some(scan) = &self.scan {
+                let s = &scan.system;
+                egui::Frame::new()
+                    .fill(p.chip_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} · {}",
+                                s.edition_id,
+                                s.display_version,
+                                s.full_build()
+                            ))
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    });
             }
 
-            ui.horizontal(|ui| {
-                if ui.button("Повторить сканирование").clicked() {
-                    self.refresh();
+            ui.add_space(6.0);
+            let search_width = (ui.available_width() - 290.0).clamp(140.0, 320.0);
+            egui::Frame::new()
+                .fill(p.card)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(12, 4))
+                .show(ui, |ui| {
+                    ui.add_sized(
+                        [search_width, 20.0],
+                        egui::TextEdit::singleline(&mut self.search)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("Поиск действия..."),
+                    );
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let theme_label = if self.dark_mode { "Светлая" } else { "Тёмная" };
+                if chip_button(ui, p, theme_label, false).clicked() {
+                    self.dark_mode = !self.dark_mode;
                 }
                 if ui
-                    .add_enabled(self.json.is_some(), egui::Button::new("Копировать JSON"))
+                    .add_enabled(
+                        self.json.is_some(),
+                        egui::Button::new(RichText::new("JSON").color(p.text).size(12.5).strong())
+                            .fill(p.chip_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                    )
                     .clicked()
                 {
                     if let Some(json) = &self.json {
@@ -290,189 +515,606 @@ impl eframe::App for AppState {
                         self.status = "JSON скопирован в буфер обмена.".to_string();
                     }
                 }
-                if ui
-                    .add_enabled(!self.selected.is_empty(), egui::Button::new("Построить план"))
-                    .clicked()
-                {
-                    self.make_plan();
-                }
-                if ui
-                    .add_enabled(
-                        self.last_log.is_some() && self.rollback_confirmed,
-                        egui::Button::new("Откатить последний запуск"),
-                    )
-                    .clicked()
-                {
-                    self.rollback_last();
+                if chip_button(ui, p, "Сканировать", false).clicked() {
+                    self.refresh();
                 }
             });
-            if self.last_log.is_some() {
+        });
+    }
+
+    fn render_filter_chips(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let (total, priv_n, clean_n, apps_n) = match &self.catalog {
+            Some(c) => (
+                c.actions.len(),
+                c.actions.iter().filter(|a| a.category == ActionCategory::Privacy).count(),
+                c.actions.iter().filter(|a| a.category == ActionCategory::Cleanup).count(),
+                c.actions.iter().filter(|a| a.category == ActionCategory::AppRemoval).count(),
+            ),
+            None => (0, 0, 0, 0),
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            if chip_button(ui, p, &format!("Все {total}"), self.tab == Tab::All).clicked() {
+                self.tab = Tab::All;
+            }
+            if chip_button(
+                ui,
+                p,
+                &format!("Конфиденциальность {priv_n}"),
+                self.tab == Tab::Privacy,
+            )
+            .clicked()
+            {
+                self.tab = Tab::Privacy;
+            }
+            if chip_button(ui, p, &format!("Очистка {clean_n}"), self.tab == Tab::Cleanup).clicked()
+            {
+                self.tab = Tab::Cleanup;
+            }
+            if chip_button(ui, p, &format!("Приложения {apps_n}"), self.tab == Tab::Apps).clicked()
+            {
+                self.tab = Tab::Apps;
+            }
+            if chip_button(
+                ui,
+                p,
+                &format!("Установщики {}", self.installer_requests.len()),
+                self.tab == Tab::Installers,
+            )
+            .clicked()
+            {
+                self.tab = Tab::Installers;
+            }
+            if chip_button(ui, p, "Журнал", self.tab == Tab::Log).clicked() {
+                self.tab = Tab::Log;
+            }
+        });
+    }
+
+    fn render_kpi_row(&self, ui: &mut egui::Ui, p: Palette) {
+        let (Some(catalog), Some(scan)) = (&self.catalog, &self.scan) else {
+            return;
+        };
+        let mut clean_bytes = 0u64;
+        let mut priv_ok = 0usize;
+        let mut apps_ok = 0usize;
+        for a in &catalog.actions {
+            if let Some(s) = scan.actions.iter().find(|x| x.action_id == a.id) {
+                match a.category {
+                    ActionCategory::Cleanup => {
+                        if let Some(b) = s.estimated_bytes {
+                            clean_bytes = clean_bytes.saturating_add(b);
+                        }
+                    }
+                    ActionCategory::Privacy => {
+                        if s.applicable {
+                            priv_ok += 1;
+                        }
+                    }
+                    ActionCategory::AppRemoval => {
+                        if s.applicable {
+                            apps_ok += 1;
+                        }
+                    }
+                    ActionCategory::Installer => {}
+                }
+            }
+        }
+
+        let ink = Color32::from_rgb(31, 22, 56);
+        ui.columns(3, |cols| {
+            pastel_card(p.accent_cleanup).show(&mut cols[0], |ui| {
+                ui.label(RichText::new("Оценка очистки").size(12.0).color(ink.gamma_multiply(0.75)));
+                ui.label(RichText::new(fmt_mb(clean_bytes)).strong().size(22.0).color(ink));
+                ui.label(RichText::new("кэши, temp и логи").size(11.0).color(ink.gamma_multiply(0.65)));
+            });
+            pastel_card(p.accent_privacy).show(&mut cols[1], |ui| {
+                ui.label(RichText::new("Конфиденциальность").size(12.0).color(ink.gamma_multiply(0.75)));
+                ui.label(RichText::new(format!("{priv_ok} доступно")).strong().size(22.0).color(ink));
+                ui.label(RichText::new("обратимые настройки").size(11.0).color(ink.gamma_multiply(0.65)));
+            });
+            pastel_card(p.accent_apps).show(&mut cols[2], |ui| {
+                ui.label(RichText::new("Встроенные AppX").size(12.0).color(ink.gamma_multiply(0.75)));
+                ui.label(RichText::new(format!("{apps_ok} найдено")).strong().size(22.0).color(ink));
+                ui.label(RichText::new("только текущий профиль").size(11.0).color(ink.gamma_multiply(0.65)));
+            });
+        });
+    }
+
+    fn render_action_list(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let (Some(catalog), Some(scan)) = (&self.catalog, &self.scan) else {
+            card_frame(p).show(ui, |ui| {
+                ui.label(RichText::new(&self.summary).monospace().color(p.text_muted));
+            });
+            return;
+        };
+
+        let query = self.search.trim().to_ascii_lowercase();
+        let actions: Vec<&Action> = catalog
+            .actions
+            .iter()
+            .filter(|a| match self.tab {
+                Tab::All => true,
+                Tab::Privacy => a.category == ActionCategory::Privacy,
+                Tab::Cleanup => a.category == ActionCategory::Cleanup,
+                Tab::Apps => a.category == ActionCategory::AppRemoval,
+                Tab::Installers | Tab::Log => false,
+            })
+            .filter(|a| {
+                query.is_empty()
+                    || a.title.to_ascii_lowercase().contains(&query)
+                    || a.id.to_ascii_lowercase().contains(&query)
+                    || a.impact.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        if actions.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.label(RichText::new("Ничего не найдено по фильтру.").color(p.text_muted));
+            });
+            return;
+        }
+
+        for action in actions {
+            let scan_item = scan.actions.iter().find(|s| s.action_id == action.id);
+            let applicable = scan_item.is_some_and(|s| s.applicable);
+            let state_text = scan_item.map(|s| s.current_state.as_str()).unwrap_or("unknown");
+            let skip_reason = scan_item.and_then(|s| s.skip_reason.as_deref());
+            let est_bytes = scan_item.and_then(|s| s.estimated_bytes);
+            let (accent, letter) = category_accent(p, &action.category);
+
+            card_frame(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Pastel letter tile
+                    egui::Frame::new()
+                        .fill(accent)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(11, 7))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(letter)
+                                    .color(Color32::from_rgb(31, 22, 56))
+                                    .strong()
+                                    .size(16.0),
+                            );
+                        });
+
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let mut checked = self.selected.contains(&action.id);
+                            if ui
+                                .add_enabled(
+                                    applicable,
+                                    egui::Checkbox::new(
+                                        &mut checked,
+                                        RichText::new(&action.title).strong().color(p.text),
+                                    ),
+                                )
+                                .changed()
+                            {
+                                if checked {
+                                    self.selected.insert(action.id.clone());
+                                } else {
+                                    self.selected.remove(&action.id);
+                                }
+                            }
+                            if let Some(b) = est_bytes {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("~{}", fmt_mb(b)))
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                });
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let (badge_bg, badge_fg) = if applicable {
+                                (p.ok_bg, p.ok_fg)
+                            } else {
+                                (p.warn_bg, p.warn_fg)
+                            };
+                            egui::Frame::new()
+                                .fill(badge_bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(state_text).size(11.0).color(badge_fg));
+                                });
+                            ui.label(RichText::new(&action.id).size(11.0).color(p.text_muted));
+                        });
+                        ui.label(RichText::new(&action.impact).size(11.5).color(p.text_muted));
+                        if let Some(reason) = skip_reason {
+                            ui.label(RichText::new(reason).size(11.0).color(p.warn_fg));
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+    }
+
+    fn render_installers_tab(&mut self, ui: &mut egui::Ui, p: Palette) {
+        card_frame(p).show(ui, |ui| {
+            ui.label(
+                RichText::new("Пакетная тихая установка (MSI / EXE)")
+                    .strong()
+                    .size(16.0)
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Файл:").color(p.text_muted));
+                ui.add_sized(
+                    [ui.available_width() - 8.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.installer_path_input)
+                        .hint_text(r"C:\path\to\setup.msi или setup.exe"),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Аргументы EXE:").color(p.text_muted));
+                ui.add_sized(
+                    [220.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.installer_args_input)
+                        .hint_text("/VERYSILENT /NORESTART"),
+                );
+                ui.checkbox(&mut self.installer_defer_reboot, "Отложить при перезагрузке");
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let can_add = !self.installer_path_input.trim().is_empty();
+                if pill_button(ui, "Добавить пакет", p.cta_bg, p.cta_fg, can_add).clicked() {
+                    let args: Vec<String> = self
+                        .installer_args_input
+                        .split_whitespace()
+                        .map(String::from)
+                        .collect();
+                    self.installer_requests.push(InstallerRequest {
+                        path: self.installer_path_input.trim().to_string(),
+                        args,
+                        requires_reboot_before: self.installer_defer_reboot,
+                    });
+                    self.installer_path_input.clear();
+                    self.installer_args_input.clear();
+                    self.installer_defer_reboot = false;
+                }
+                let can_build = !self.installer_requests.is_empty();
+                if pill_button(
+                    ui,
+                    "Построить очередь",
+                    p.cta_secondary_bg,
+                    p.cta_secondary_fg,
+                    can_build,
+                )
+                .clicked()
+                {
+                    self.build_queue_plan();
+                }
+            });
+        });
+
+        if !self.installer_requests.is_empty() {
+            ui.add_space(8.0);
+            card_frame(p).show(ui, |ui| {
+                ui.label(RichText::new("Пакеты в очереди:").strong().color(p.text));
+                for (i, req) in self.installer_requests.iter().enumerate() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}. {} | args={:?} | defer_on_reboot={}",
+                            i + 1,
+                            req.path,
+                            req.args,
+                            req.requires_reboot_before
+                        ))
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                }
+            });
+        }
+
+        let mut trigger_run_queue = false;
+        if let Some((plan, skipped)) = &self.installer_plan {
+            let plan_text = format_installer_plan_human(plan, skipped);
+            let has_items = !plan.items.is_empty();
+            ui.add_space(8.0);
+            card_frame(p).show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(plan_text)
+                            .monospace()
+                            .size(12.0)
+                            .color(p.text),
+                    )
+                    .selectable(true),
+                );
+                if has_items {
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.installer_confirmed,
+                        "Подтверждаю запуск очереди установки",
+                    );
+                    if pill_button(
+                        ui,
+                        "Запустить очередь",
+                        p.cta_bg,
+                        p.cta_fg,
+                        self.installer_confirmed,
+                    )
+                    .clicked()
+                    {
+                        trigger_run_queue = true;
+                    }
+                }
+            });
+        }
+        if trigger_run_queue {
+            self.run_queue_plan();
+        }
+
+        if self.reboot_recommended {
+            ui.add_space(8.0);
+            pastel_card(p.warn_bg).show(ui, |ui| {
+                ui.label(
+                    RichText::new("Для завершения установки требуется перезагрузка системы.")
+                        .strong()
+                        .color(p.warn_fg),
+                );
+                ui.checkbox(&mut self.reboot_confirmed, "Подтверждаю перезагрузку сейчас");
+                if pill_button(
+                    ui,
+                    "Перезагрузить сейчас",
+                    p.cta_secondary_bg,
+                    p.cta_secondary_fg,
+                    self.reboot_confirmed,
+                )
+                .clicked()
+                {
+                    if let Err(err) = request_system_reboot() {
+                        self.status = format!("Ошибка перезагрузки: {err}");
+                    }
+                }
+            });
+        }
+    }
+
+    fn render_log_tab(&self, ui: &mut egui::Ui, p: Palette) {
+        if !self.log_text.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.label(RichText::new("Журнал последнего действия").strong().color(p.text));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&self.log_text).monospace().size(12.0).color(p.text),
+                    )
+                    .selectable(true),
+                );
+            });
+            ui.add_space(8.0);
+        }
+        card_frame(p).show(ui, |ui| {
+            ui.label(RichText::new("Сводка сканирования").strong().color(p.text));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.summary)
+                        .monospace()
+                        .size(11.5)
+                        .color(p.text_muted),
+                )
+                .selectable(true),
+            );
+        });
+    }
+
+    fn render_summary_sidebar(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let mut sel_bytes = 0u64;
+        let mut sel_priv = 0usize;
+        let mut sel_clean = 0usize;
+        let mut sel_apps = 0usize;
+        if let (Some(catalog), Some(scan)) = (&self.catalog, &self.scan) {
+            for id in &self.selected {
+                if let Some(a) = catalog.actions.iter().find(|x| &x.id == id) {
+                    match a.category {
+                        ActionCategory::Privacy => sel_priv += 1,
+                        ActionCategory::Cleanup => {
+                            sel_clean += 1;
+                            if let Some(b) = scan
+                                .actions
+                                .iter()
+                                .find(|s| s.action_id == a.id)
+                                .and_then(|s| s.estimated_bytes)
+                            {
+                                sel_bytes = sel_bytes.saturating_add(b);
+                            }
+                        }
+                        ActionCategory::AppRemoval => sel_apps += 1,
+                        ActionCategory::Installer => {}
+                    }
+                }
+            }
+        }
+
+        let ink = Color32::from_rgb(31, 22, 56);
+        pastel_card(p.accent_cleanup).show(ui, |ui| {
+            ui.label(RichText::new("Выбрано в план").size(12.5).color(ink.gamma_multiply(0.75)));
+            ui.label(
+                RichText::new(format!("{} действий", self.selected.len()))
+                    .strong()
+                    .size(28.0)
+                    .color(ink),
+            );
+            if sel_bytes > 0 {
+                ui.label(
+                    RichText::new(format!("~{} освободится", fmt_mb(sel_bytes)))
+                        .strong()
+                        .size(13.5)
+                        .color(ink),
+                );
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("Конфиденциальность: {sel_priv}")).size(12.0).color(ink));
+            ui.label(RichText::new(format!("Очистка: {sel_clean}")).size(12.0).color(ink));
+            ui.label(RichText::new(format!("Приложения: {sel_apps}")).size(12.0).color(ink));
+            ui.add_space(10.0);
+            let can_plan = !self.selected.is_empty();
+            if pill_button(
+                ui,
+                "Построить план",
+                Color32::from_rgb(39, 23, 70),
+                Color32::WHITE,
+                can_plan,
+            )
+            .clicked()
+            {
+                self.make_plan();
+            }
+        });
+
+        let mut trigger_execute = false;
+        if let Some(plan) = &self.plan {
+            let plan_text = format_plan_human(plan);
+            let irrev_lines: Vec<String> = irreversible_items(plan)
+                .into_iter()
+                .map(|item| format!("  - {} ({:?})", item.action_id, item.reversibility))
+                .collect();
+            let has_irrev = !irrev_lines.is_empty();
+            ui.add_space(8.0);
+            card_frame(p).show(ui, |ui| {
+                ui.label(RichText::new("Подтверждение плана").strong().color(p.text));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .id_salt("plan_preview")
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(plan_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                            )
+                            .selectable(true),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.plan_confirmed, "Подтверждаю выполнение плана");
+                if has_irrev {
+                    ui.add_space(4.0);
+                    ui.colored_label(p.warn_fg, "Необратимые операции в плане:");
+                    for line in &irrev_lines {
+                        ui.label(RichText::new(line).size(11.5).color(p.warn_fg));
+                    }
+                    ui.checkbox(
+                        &mut self.irreversible_confirmed,
+                        "Подтверждаю все необратимые операции",
+                    );
+                }
+                ui.add_space(6.0);
+                let can_apply = self.plan_confirmed && (!has_irrev || self.irreversible_confirmed);
+                if pill_button(ui, "Применить план", p.cta_bg, p.cta_fg, can_apply).clicked() {
+                    trigger_execute = true;
+                }
+            });
+        }
+        if trigger_execute {
+            self.execute_plan();
+        }
+
+        if self.last_log.is_some() {
+            ui.add_space(8.0);
+            card_frame(p).show(ui, |ui| {
+                ui.label(RichText::new("Откат").strong().color(p.text));
                 ui.checkbox(
                     &mut self.rollback_confirmed,
                     "Подтверждаю откат обратимых настроек из последнего запуска",
                 );
-            }
-
-            ui.label(&self.status);
-            ui.separator();
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.summary).monospace())
-                        .selectable(true),
-                );
-
-                if let (Some(catalog), Some(scan)) = (&self.catalog, &self.scan) {
-                    ui.add_space(8.0);
-                    ui.strong("Выбор действий (вручную):");
-                    for action in &catalog.actions {
-                        let scan_item = scan.actions.iter().find(|s| s.action_id == action.id);
-                        let applicable = scan_item.is_some_and(|s| s.applicable);
-                        let mut checked = self.selected.contains(&action.id);
-                        let label = format!("{} ({})", action.title, action.id);
-                        if ui
-                            .add_enabled(applicable, egui::Checkbox::new(&mut checked, label))
-                            .changed()
-                        {
-                            if checked {
-                                self.selected.insert(action.id.clone());
-                            } else {
-                                self.selected.remove(&action.id);
-                            }
-                        }
-                    }
-                }
-
-                if let Some(plan) = &self.plan {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.strong("Подтверждение плана:");
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(format_plan_human(plan)).monospace())
-                            .selectable(true),
-                    );
-                    ui.checkbox(&mut self.plan_confirmed, "Подтверждаю выполнение плана");
-                    let irrev = irreversible_items(plan);
-                    let has_irrev = !irrev.is_empty();
-                    if has_irrev {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "Необратимые операции в плане:",
-                        );
-                        for item in &irrev {
-                            ui.label(format!("  - {} ({:?})", item.action_id, item.reversibility));
-                        }
-                        ui.checkbox(
-                            &mut self.irreversible_confirmed,
-                            "Подтверждаю выполнение всех необратимых операций",
-                        );
-                    }
-                    let can_apply =
-                        self.plan_confirmed && (!has_irrev || self.irreversible_confirmed);
-                    if ui
-                        .add_enabled(can_apply, egui::Button::new("Применить план"))
-                        .clicked()
-                    {
-                        self.execute_plan();
-                    }
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.strong("Пакетная тихая установка (MSI / EXE):");
-                ui.horizontal(|ui| {
-                    ui.label("Файл:");
-                    ui.text_edit_singleline(&mut self.installer_path_input);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Аргументы EXE:");
-                    ui.text_edit_singleline(&mut self.installer_args_input);
-                    ui.checkbox(&mut self.installer_defer_reboot, "Отложить при перезагрузке");
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.installer_path_input.trim().is_empty(),
-                            egui::Button::new("Добавить пакет"),
-                        )
-                        .clicked()
-                    {
-                        let args: Vec<String> = self
-                            .installer_args_input
-                            .split_whitespace()
-                            .map(String::from)
-                            .collect();
-                        self.installer_requests.push(InstallerRequest {
-                            path: self.installer_path_input.trim().to_string(),
-                            args,
-                            requires_reboot_before: self.installer_defer_reboot,
-                        });
-                        self.installer_path_input.clear();
-                        self.installer_args_input.clear();
-                        self.installer_defer_reboot = false;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.installer_requests.is_empty(),
-                            egui::Button::new("Построить очередь"),
-                        )
-                        .clicked()
-                    {
-                        self.build_queue_plan();
-                    }
-                });
-                if let Some((plan, skipped)) = &self.installer_plan {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format_installer_plan_human(plan, skipped))
-                                .monospace(),
-                        )
-                        .selectable(true),
-                    );
-                    if !plan.items.is_empty() {
-                        ui.checkbox(
-                            &mut self.installer_confirmed,
-                            "Подтверждаю запуск очереди установки",
-                        );
-                        if ui
-                            .add_enabled(
-                                self.installer_confirmed,
-                                egui::Button::new("Запустить очередь"),
-                            )
-                            .clicked()
-                        {
-                            self.run_queue_plan();
-                        }
-                    }
-                }
-
-                if self.reboot_recommended {
-                    ui.add_space(6.0);
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "Для завершения установки требуется перезагрузка системы.",
-                    );
-                    ui.checkbox(&mut self.reboot_confirmed, "Подтверждаю перезагрузку сейчас");
-                    if ui
-                        .add_enabled(self.reboot_confirmed, egui::Button::new("Перезагрузить сейчас"))
-                        .clicked()
-                    {
-                        if let Err(err) = request_system_reboot() {
-                            self.status = format!("Ошибка перезагрузки: {err}");
-                        }
-                    }
-                }
-
-                if !self.log_text.is_empty() {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.strong("Журнал последнего действия:");
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.log_text).monospace())
-                            .selectable(true),
-                    );
+                if pill_button(
+                    ui,
+                    "Откатить последний запуск",
+                    p.cta_secondary_bg,
+                    p.cta_secondary_fg,
+                    self.rollback_confirmed,
+                )
+                .clicked()
+                {
+                    self.rollback_last();
                 }
             });
-        });
+        }
+
+        if self.interrupted_count > 0 {
+            ui.add_space(8.0);
+            pastel_card(p.warn_bg).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Незавершённых запусков: {}. Проверьте состояние и журнал.",
+                        self.interrupted_count
+                    ))
+                    .size(12.0)
+                    .color(p.warn_fg),
+                );
+            });
+        }
+    }
+}
+
+impl eframe::App for AppState {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let p = self.palette();
+        apply_visuals(ui.ctx(), p);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(16)))
+            .show(ui, |ui| {
+                self.render_top_bar(ui, p);
+                ui.add_space(10.0);
+                self.render_filter_chips(ui, p);
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    let side_w = 276.0;
+                    let main_w = (ui.available_width() - side_w - 14.0).max(360.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(main_w, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("main_scroll")
+                                .show(ui, |ui| {
+                                    if self.tab == Tab::All {
+                                        self.render_kpi_row(ui, p);
+                                        ui.add_space(10.0);
+                                    }
+                                    match self.tab {
+                                        Tab::Installers => self.render_installers_tab(ui, p),
+                                        Tab::Log => self.render_log_tab(ui, p),
+                                        Tab::All | Tab::Privacy | Tab::Cleanup | Tab::Apps => {
+                                            self.render_action_list(ui, p)
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    ui.add_space(14.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(side_w, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("side_scroll")
+                                .show(ui, |ui| {
+                                    self.render_summary_sidebar(ui, p);
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(&self.status).size(11.5).color(p.text_muted),
+                                    );
+                                });
+                        },
+                    );
+                });
+            });
     }
 }
