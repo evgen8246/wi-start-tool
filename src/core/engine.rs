@@ -27,6 +27,13 @@ pub trait StateBackend: SystemProbe {
     fn volume_free_space(&self, _action: &Action) -> Result<Option<(String, u64)>, String> {
         Ok(None)
     }
+    fn inspect_app_removal(&self, _action: &Action) -> Result<(bool, String, Option<String>), String> {
+        Ok((
+            false,
+            "unknown".to_string(),
+            Some("app check not implemented".to_string()),
+        ))
+    }
 }
 
 pub trait RunStorage {
@@ -92,6 +99,24 @@ pub fn run_scan(backend: &dyn StateBackend, catalog: &Catalog) -> Result<ScanRes
                     current_state: "unknown".to_string(),
                     skip_reason: Some(format!("unknown handler '{}'", action.handler)),
                     estimated_bytes: None,
+                };
+            }
+            if action.category == ActionCategory::AppRemoval {
+                return match backend.inspect_app_removal(action) {
+                    Ok((applicable, state, note)) => ActionScan {
+                        action_id: action.id.clone(),
+                        applicable,
+                        current_state: state,
+                        skip_reason: note,
+                        estimated_bytes: None,
+                    },
+                    Err(err) => ActionScan {
+                        action_id: action.id.clone(),
+                        applicable: false,
+                        current_state: "error".to_string(),
+                        skip_reason: Some(err),
+                        estimated_bytes: None,
+                    },
                 };
             }
             if action.category == ActionCategory::Cleanup {
@@ -345,7 +370,37 @@ pub fn apply_plan(
             }
         };
 
-        if action.category == ActionCategory::Cleanup {
+        if action.category == ActionCategory::AppRemoval {
+            match backend.inspect_app_removal(action) {
+                Ok((true, _, _)) => {}
+                Ok((false, state, reason)) => {
+                    log.operations.push(OperationResult {
+                        action_id: item.action_id.clone(),
+                        status: OperationStatus::Skipped,
+                        reason: reason.or_else(|| Some("package not removable".to_string())),
+                        exit_code: None,
+                        reboot_required: false,
+                        previous_value: None,
+                        verified_state: Some(state),
+                    });
+                    storage.save_log(&log)?;
+                    continue;
+                }
+                Err(err) => {
+                    log.operations.push(OperationResult {
+                        action_id: item.action_id.clone(),
+                        status: OperationStatus::Failed,
+                        reason: Some(err),
+                        exit_code: None,
+                        reboot_required: false,
+                        previous_value: None,
+                        verified_state: None,
+                    });
+                    storage.save_log(&log)?;
+                    continue;
+                }
+            }
+        } else if action.category == ActionCategory::Cleanup {
             if let Ok(Some(reason)) = backend.check_cleanup_applicability(action) {
                 log.operations.push(OperationResult {
                     action_id: item.action_id.clone(),

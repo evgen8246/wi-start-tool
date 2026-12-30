@@ -1,5 +1,6 @@
 use crate::core::{Action, ActionCategory, RegSnapshot, StateBackend, SystemInfo, SystemProbe};
 
+pub mod appx;
 pub mod cleanup;
 
 pub struct WindowsProbe;
@@ -36,7 +37,7 @@ impl SystemProbe for WindowsProbe {
 #[cfg(windows)]
 impl StateBackend for WindowsProbe {
     fn read_state(&self, action: &Action) -> Result<RegSnapshot, String> {
-        if action.category == ActionCategory::Cleanup {
+        if matches!(action.category, ActionCategory::Cleanup | ActionCategory::AppRemoval) {
             return Ok(RegSnapshot::Absent);
         }
         let spec = win32::find_spec(&action.handler)?;
@@ -44,6 +45,14 @@ impl StateBackend for WindowsProbe {
     }
 
     fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String> {
+        if action.category == ActionCategory::AppRemoval {
+            let pkg = action
+                .package_id
+                .as_deref()
+                .ok_or_else(|| format!("missing package_id for '{}'", action.id))?;
+            appx::remove_and_verify(pkg)?;
+            return Ok(RegSnapshot::Absent);
+        }
         if action.category == ActionCategory::Cleanup {
             if action.handler == "cleanup_update_remnants" {
                 cleanup::run_update_remnants_cleanup()?;
@@ -61,8 +70,8 @@ impl StateBackend for WindowsProbe {
     }
 
     fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String> {
-        if action.category == ActionCategory::Cleanup {
-            return Err("cleanup operations are irreversible".to_string());
+        if matches!(action.category, ActionCategory::Cleanup | ActionCategory::AppRemoval) {
+            return Err("cleanup and app removal cannot be rolled back via registry".to_string());
         }
         let spec = win32::find_spec(&action.handler)?;
         win32::write_dword_at(spec.hive, spec.subkey, spec.value_name, target)?;
@@ -70,7 +79,7 @@ impl StateBackend for WindowsProbe {
     }
 
     fn check_policy_conflict(&self, action: &Action) -> Result<Option<String>, String> {
-        if action.category == ActionCategory::Cleanup {
+        if matches!(action.category, ActionCategory::Cleanup | ActionCategory::AppRemoval) {
             return Ok(None);
         }
         let spec = win32::find_spec(&action.handler)?;
@@ -96,6 +105,43 @@ impl StateBackend for WindowsProbe {
             .map(|t| t.path)
             .unwrap_or_else(|| std::path::PathBuf::from(r"C:\"));
         Ok(cleanup::volume_free_bytes(&probe_path).ok())
+    }
+
+    fn inspect_app_removal(&self, action: &Action) -> Result<(bool, String, Option<String>), String> {
+        let pkg = action
+            .package_id
+            .as_deref()
+            .ok_or_else(|| format!("missing package_id for '{}'", action.id))?;
+        match appx::inspect_package(pkg)? {
+            appx::AppxInspectResult::NotInstalled => Ok((
+                false,
+                "not installed".to_string(),
+                Some("not installed in current user profile".to_string()),
+            )),
+            appx::AppxInspectResult::Ambiguous(n) => Ok((
+                false,
+                "ambiguous".to_string(),
+                Some(format!("ambiguous package match ({n} packages)")),
+            )),
+            appx::AppxInspectResult::NonRemovable(full) => Ok((
+                false,
+                "non-removable".to_string(),
+                Some(format!("{full} is marked NonRemovable")),
+            )),
+            appx::AppxInspectResult::Removable { info, note } => {
+                let reinstall = action
+                    .reinstall_hint
+                    .as_deref()
+                    .map(|h| format!("reinstall: {h}"));
+                let combined: Vec<String> = [note, reinstall].into_iter().flatten().collect();
+                let skip_or_note = if combined.is_empty() {
+                    None
+                } else {
+                    Some(combined.join("; "))
+                };
+                Ok((true, format!("installed ({})", info.package_full_name), skip_or_note))
+            }
+        }
     }
 }
 

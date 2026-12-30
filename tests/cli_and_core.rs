@@ -10,6 +10,10 @@ use wi_start_tool::core::{
     ActionScope, Catalog, Confirmations, OperationStatus, Plan, RegSnapshot, Reversibility,
     RunLog, RunStorage, StateBackend, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
 };
+use wi_start_tool::platform::windows::appx::{
+    dependency_note, evaluate_matches, parse_appx_json, ps_single_quote, AppxInspectResult,
+    AppxPackageInfo,
+};
 use wi_start_tool::platform::windows::cleanup::{
     clean_dir, estimate_dir, is_within_root, parse_dism_cleanup_recommended,
 };
@@ -485,7 +489,7 @@ fn cli_parsing_and_non_interactive_guards() {
 #[test]
 fn privacy_catalog_has_all_14_settings_and_handles_policy_conflicts() {
     let catalog = sample_catalog();
-    assert_eq!(catalog.actions.len(), 21);
+    assert_eq!(catalog.actions.len(), 34);
     let privacy_count = catalog
         .actions
         .iter()
@@ -496,8 +500,14 @@ fn privacy_catalog_has_all_14_settings_and_handles_policy_conflicts() {
         .iter()
         .filter(|a| a.category == ActionCategory::Cleanup)
         .count();
+    let appx_count = catalog
+        .actions
+        .iter()
+        .filter(|a| a.category == ActionCategory::AppRemoval)
+        .count();
     assert_eq!(privacy_count, 14);
     assert_eq!(cleanup_count, 7);
+    assert_eq!(appx_count, 13);
     assert!(catalog
         .actions
         .iter()
@@ -615,4 +625,48 @@ fn cleanup_requires_separate_irreversible_confirmation() {
     )
     .unwrap();
     assert_eq!(log.operations[0].status, OperationStatus::Applied);
+}
+
+#[test]
+fn appx_matching_escaping_and_xbox_preservation() {
+    assert_eq!(ps_single_quote("a'b"), "'a''b'");
+    assert!(parse_appx_json("").unwrap().is_empty());
+
+    let one = parse_appx_json(
+        r#"{"Name":"Microsoft.GamingApp","PackageFullName":"Microsoft.GamingApp_1.0_x64__8wekyb3d8bbwe","PackageFamilyName":"Microsoft.GamingApp_8wekyb3d8bbwe","NonRemovable":false}"#,
+    )
+    .unwrap();
+    assert_eq!(one.len(), 1);
+    let dep = dependency_note("Microsoft.GamingApp").unwrap();
+    assert!(dep.contains("Microsoft.XboxGamingOverlay"));
+    assert!(dep.contains("Microsoft.XboxIdentityProvider"));
+
+    assert_eq!(evaluate_matches(&[], None, None), AppxInspectResult::NotInstalled);
+    assert_eq!(
+        evaluate_matches(&[one[0].clone(), one[0].clone()], None, None),
+        AppxInspectResult::Ambiguous(2)
+    );
+    let non_rem = AppxPackageInfo {
+        non_removable: true,
+        ..one[0].clone()
+    };
+    assert!(matches!(
+        evaluate_matches(&[non_rem], None, None),
+        AppxInspectResult::NonRemovable(_)
+    ));
+    assert!(matches!(
+        evaluate_matches(&one, None, Some(dep)),
+        AppxInspectResult::Removable { .. }
+    ));
+
+    let catalog = sample_catalog();
+    let xbox = catalog.actions.iter().find(|a| a.id == "appx-xbox").unwrap();
+    assert_eq!(xbox.package_id.as_deref(), Some("Microsoft.GamingApp"));
+    assert_eq!(xbox.reversibility, Reversibility::ReinstallOnly);
+    assert!(xbox.reinstall_hint.is_some());
+    assert!(catalog
+        .actions
+        .iter()
+        .filter(|a| a.category == ActionCategory::AppRemoval)
+        .all(|a| a.scope == ActionScope::CurrentUser && a.reversibility == Reversibility::ReinstallOnly));
 }

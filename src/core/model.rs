@@ -168,6 +168,7 @@ pub fn is_known_handler(handler: &str) -> bool {
             | "cleanup_windows_temp"
             | "cleanup_update_remnants"
             | "cleanup_crash_dumps_logs"
+            | "appx_remove_current_user"
     )
 }
 
