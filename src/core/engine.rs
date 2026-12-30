@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::model::{
-    is_known_handler, Action, ActionScan, Catalog, OperationResult, OperationStatus, Plan,
-    PlanItem, RegSnapshot, Reversibility, RunLog, ScanResult, SystemInfo, PLAN_SCHEMA_VERSION,
-    RUN_LOG_SCHEMA_VERSION, SCAN_SCHEMA_VERSION,
+    is_known_handler, Action, ActionCategory, ActionScan, Catalog, OperationResult,
+    OperationStatus, Plan, PlanItem, RegSnapshot, Reversibility, RunLog, ScanResult, SystemInfo,
+    PLAN_SCHEMA_VERSION, RUN_LOG_SCHEMA_VERSION, SCAN_SCHEMA_VERSION,
 };
 
 pub trait SystemProbe {
@@ -16,6 +16,15 @@ pub trait StateBackend: SystemProbe {
     fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String>;
     fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String>;
     fn check_policy_conflict(&self, _action: &Action) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn check_cleanup_applicability(&self, _action: &Action) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn estimate_cleanup_bytes(&self, _action: &Action) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+    fn volume_free_space(&self, _action: &Action) -> Result<Option<(String, u64)>, String> {
         Ok(None)
     }
 }
@@ -83,6 +92,37 @@ pub fn run_scan(backend: &dyn StateBackend, catalog: &Catalog) -> Result<ScanRes
                     current_state: "unknown".to_string(),
                     skip_reason: Some(format!("unknown handler '{}'", action.handler)),
                     estimated_bytes: None,
+                };
+            }
+            if action.category == ActionCategory::Cleanup {
+                match backend.check_cleanup_applicability(action) {
+                    Ok(Some(reason)) => {
+                        return ActionScan {
+                            action_id: action.id.clone(),
+                            applicable: false,
+                            current_state: "unavailable".to_string(),
+                            skip_reason: Some(reason),
+                            estimated_bytes: None,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return ActionScan {
+                            action_id: action.id.clone(),
+                            applicable: false,
+                            current_state: "error".to_string(),
+                            skip_reason: Some(err),
+                            estimated_bytes: None,
+                        };
+                    }
+                }
+                let estimated_bytes = backend.estimate_cleanup_bytes(action).ok().flatten();
+                return ActionScan {
+                    action_id: action.id.clone(),
+                    applicable: true,
+                    current_state: "ready".to_string(),
+                    skip_reason: None,
+                    estimated_bytes,
                 };
             }
             match backend.check_policy_conflict(action) {
@@ -305,7 +345,21 @@ pub fn apply_plan(
             }
         };
 
-        if current.describe() != item.observed_state {
+        if action.category == ActionCategory::Cleanup {
+            if let Ok(Some(reason)) = backend.check_cleanup_applicability(action) {
+                log.operations.push(OperationResult {
+                    action_id: item.action_id.clone(),
+                    status: OperationStatus::Skipped,
+                    reason: Some(reason),
+                    exit_code: None,
+                    reboot_required: false,
+                    previous_value: None,
+                    verified_state: Some("unavailable".to_string()),
+                });
+                storage.save_log(&log)?;
+                continue;
+            }
+        } else if current.describe() != item.observed_state {
             log.operations.push(OperationResult {
                 action_id: item.action_id.clone(),
                 status: OperationStatus::Skipped,
@@ -350,10 +404,24 @@ pub fn apply_plan(
             continue;
         }
 
+        let free_before = if action.category == ActionCategory::Cleanup {
+            backend.volume_free_space(action).ok().flatten()
+        } else {
+            None
+        };
         match backend.apply_action(action) {
             Ok(verified) => {
                 log.operations[op_idx].status = OperationStatus::Applied;
                 log.operations[op_idx].verified_state = Some(verified.describe());
+                if let (Some((vol, before)), Some((_, after))) = (
+                    free_before,
+                    backend.volume_free_space(action).ok().flatten(),
+                ) {
+                    let delta = after as i128 - before as i128;
+                    log.operations[op_idx].reason = Some(format!(
+                        "volume {vol} free delta: {delta:+} bytes (background activity may affect measurement)"
+                    ));
+                }
             }
             Err(err) => {
                 log.operations[op_idx].status = OperationStatus::Failed;
@@ -538,6 +606,9 @@ pub fn format_scan_human(result: &ScanResult) -> String {
             "\n- {} [{}]: {}",
             action.action_id, status, action.current_state
         ));
+        if let Some(bytes) = action.estimated_bytes {
+            out.push_str(&format!(" (~{:.2} MB)", bytes as f64 / (1024.0 * 1024.0)));
+        }
         if let Some(reason) = &action.skip_reason {
             out.push_str(&format!(" ({reason})"));
         }

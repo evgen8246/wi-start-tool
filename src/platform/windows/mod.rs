@@ -1,4 +1,6 @@
-use crate::core::{Action, RegSnapshot, StateBackend, SystemInfo, SystemProbe};
+use crate::core::{Action, ActionCategory, RegSnapshot, StateBackend, SystemInfo, SystemProbe};
+
+pub mod cleanup;
 
 pub struct WindowsProbe;
 
@@ -34,11 +36,22 @@ impl SystemProbe for WindowsProbe {
 #[cfg(windows)]
 impl StateBackend for WindowsProbe {
     fn read_state(&self, action: &Action) -> Result<RegSnapshot, String> {
+        if action.category == ActionCategory::Cleanup {
+            return Ok(RegSnapshot::Absent);
+        }
         let spec = win32::find_spec(&action.handler)?;
         win32::read_dword_at(spec.hive, spec.subkey, spec.value_name)
     }
 
     fn apply_action(&self, action: &Action) -> Result<RegSnapshot, String> {
+        if action.category == ActionCategory::Cleanup {
+            if action.handler == "cleanup_update_remnants" {
+                cleanup::run_update_remnants_cleanup()?;
+            } else {
+                let _ = cleanup::run_dir_cleanup(&action.handler)?;
+            }
+            return Ok(RegSnapshot::Absent);
+        }
         let spec = win32::find_spec(&action.handler)?;
         let target = RegSnapshot::Dword {
             value: spec.apply_value,
@@ -48,14 +61,41 @@ impl StateBackend for WindowsProbe {
     }
 
     fn restore_state(&self, action: &Action, target: &RegSnapshot) -> Result<RegSnapshot, String> {
+        if action.category == ActionCategory::Cleanup {
+            return Err("cleanup operations are irreversible".to_string());
+        }
         let spec = win32::find_spec(&action.handler)?;
         win32::write_dword_at(spec.hive, spec.subkey, spec.value_name, target)?;
         win32::read_dword_at(spec.hive, spec.subkey, spec.value_name)
     }
 
     fn check_policy_conflict(&self, action: &Action) -> Result<Option<String>, String> {
+        if action.category == ActionCategory::Cleanup {
+            return Ok(None);
+        }
         let spec = win32::find_spec(&action.handler)?;
         win32::check_policies(spec.policies)
+    }
+
+    fn check_cleanup_applicability(&self, action: &Action) -> Result<Option<String>, String> {
+        if action.handler == "cleanup_update_remnants" {
+            let sys = self.detect_system()?;
+            return cleanup::check_update_remnants_applicability(sys.is_elevated);
+        }
+        Ok(None)
+    }
+
+    fn estimate_cleanup_bytes(&self, action: &Action) -> Result<Option<u64>, String> {
+        Ok(cleanup::estimate_handler(&action.handler))
+    }
+
+    fn volume_free_space(&self, action: &Action) -> Result<Option<(String, u64)>, String> {
+        let probe_path = cleanup::targets_for_handler(&action.handler)
+            .into_iter()
+            .next()
+            .map(|t| t.path)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\"));
+        Ok(cleanup::volume_free_bytes(&probe_path).ok())
     }
 }
 

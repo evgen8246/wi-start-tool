@@ -155,6 +155,83 @@
       "impact": "Stops tracking app launches for Start and Search results (Start_TrackProgs=0).",
       "reversibility": "reversible",
       "handler": "hkcu_app_launch_tracking"
+    },
+    {
+      "id": "cleanup-delivery-optimization",
+      "version": 1,
+      "title": "Clean Delivery Optimization cache",
+      "category": "cleanup",
+      "scope": "machine",
+      "requires_admin": true,
+      "impact": "Deletes cached Windows Update delivery files; packages re-download if needed.",
+      "reversibility": "irreversible",
+      "handler": "cleanup_delivery_optimization"
+    },
+    {
+      "id": "cleanup-thumbnails",
+      "version": 1,
+      "title": "Clean thumbnail cache",
+      "category": "cleanup",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Deletes thumbcache_*.db files; Explorer rebuilds thumbnails automatically.",
+      "reversibility": "irreversible",
+      "handler": "cleanup_thumbnails"
+    },
+    {
+      "id": "cleanup-directx-shaders",
+      "version": 1,
+      "title": "Clean DirectX shader cache",
+      "category": "cleanup",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Deletes D3DSCache files; shaders rebuild on next app/game launch.",
+      "reversibility": "irreversible",
+      "handler": "cleanup_directx_shaders"
+    },
+    {
+      "id": "cleanup-user-temp",
+      "version": 1,
+      "title": "Clean current user temp files",
+      "category": "cleanup",
+      "scope": "current_user",
+      "requires_admin": false,
+      "impact": "Deletes files in %TEMP%; locked/in-use files are skipped.",
+      "reversibility": "irreversible",
+      "handler": "cleanup_user_temp"
+    },
+    {
+      "id": "cleanup-windows-temp",
+      "version": 1,
+      "title": "Clean Windows temp files",
+      "category": "cleanup",
+      "scope": "machine",
+      "requires_admin": true,
+      "impact": "Deletes files in Windows\\Temp; locked/in-use files are skipped.",
+      "reversibility": "irreversible",
+      "handler": "cleanup_windows_temp"
+    },
+    {
+      "id": "cleanup-update-remnants",
+      "version": 1,
+      "title": "Clean Windows Update component store",
+      "category": "cleanup",
+      "scope": "machine",
+      "requires_admin": true,
+      "impact": "Runs DISM /StartComponentCleanup (no /ResetBase) only after /AnalyzeComponentStore verifies rollback impact.",
+      "reversibility": "irreversible",
+      "handler": "cleanup_update_remnants"
+    },
+    {
+      "id": "cleanup-crash-dumps-logs",
+      "version": 1,
+      "title": "Clean crash reports, dumps, and logs",
+      "category": "cleanup",
+      "scope": "machine",
+      "requires_admin": true,
+      "impact": "Deletes WER archives, Minidump, and CrashDumps; diagnostic history is lost permanently.",
+      "reversibility": "irreversible",
+      "handler": "cleanup_crash_dumps_logs"
     }
   ]
 }

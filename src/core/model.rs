@@ -161,6 +161,13 @@ pub fn is_known_handler(handler: &str) -> bool {
             | "hkcu_search_store_suggestions"
             | "hklm_activity_history"
             | "hkcu_app_launch_tracking"
+            | "cleanup_delivery_optimization"
+            | "cleanup_thumbnails"
+            | "cleanup_directx_shaders"
+            | "cleanup_user_temp"
+            | "cleanup_windows_temp"
+            | "cleanup_update_remnants"
+            | "cleanup_crash_dumps_logs"
     )
 }
 

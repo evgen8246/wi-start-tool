@@ -10,6 +10,9 @@ use wi_start_tool::core::{
     ActionScope, Catalog, Confirmations, OperationStatus, Plan, RegSnapshot, Reversibility,
     RunLog, RunStorage, StateBackend, SystemInfo, SystemProbe, CATALOG_SCHEMA_VERSION,
 };
+use wi_start_tool::platform::windows::cleanup::{
+    clean_dir, estimate_dir, is_within_root, parse_dism_cleanup_recommended,
+};
 use wi_start_tool::platform::windows::os_name_from_build;
 use wi_start_tool::storage::{load_embedded_catalog, parse_catalog, FileStorage};
 
@@ -287,6 +290,7 @@ fn confirmation_refusal_and_irreversible_gate_block_execution() {
     assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
 }
 
+
 #[test]
 fn stale_plan_build_sid_and_state_change_are_blocked_or_skipped() {
     let catalog = sample_catalog();
@@ -373,6 +377,7 @@ fn snapshot_write_failure_skips_setting_without_mutating_state() {
     assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
 }
 
+
 #[test]
 fn rollback_detects_external_conflict_and_keeps_current_value() {
     let catalog = sample_catalog();
@@ -401,6 +406,7 @@ fn rollback_detects_external_conflict_and_keeps_current_value() {
         .contains("external conflict"));
     assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
 }
+
 
 #[test]
 fn file_storage_lock_and_interrupted_log_detection() {
@@ -479,8 +485,29 @@ fn cli_parsing_and_non_interactive_guards() {
 #[test]
 fn privacy_catalog_has_all_14_settings_and_handles_policy_conflicts() {
     let catalog = sample_catalog();
-    assert_eq!(catalog.actions.len(), 14);
-    assert!(catalog.actions.iter().all(|a| a.reversibility == Reversibility::Reversible));
+    assert_eq!(catalog.actions.len(), 21);
+    let privacy_count = catalog
+        .actions
+        .iter()
+        .filter(|a| a.category == ActionCategory::Privacy)
+        .count();
+    let cleanup_count = catalog
+        .actions
+        .iter()
+        .filter(|a| a.category == ActionCategory::Cleanup)
+        .count();
+    assert_eq!(privacy_count, 14);
+    assert_eq!(cleanup_count, 7);
+    assert!(catalog
+        .actions
+        .iter()
+        .filter(|a| a.category == ActionCategory::Privacy)
+        .all(|a| a.reversibility == Reversibility::Reversible));
+    assert!(catalog
+        .actions
+        .iter()
+        .filter(|a| a.category == ActionCategory::Cleanup)
+        .all(|a| a.reversibility == Reversibility::Irreversible));
 
     let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Dword { value: 1 });
     let storage = MemoryStorage::new(None);
@@ -514,4 +541,78 @@ fn privacy_catalog_has_all_14_settings_and_handles_policy_conflicts() {
     assert_eq!(log.operations[0].status, OperationStatus::Skipped);
     assert!(log.operations[0].reason.as_deref().unwrap().contains("policy conflict"));
     assert_eq!(backend.get("privacy-advertising-id"), RegSnapshot::Dword { value: 1 });
+}
+
+#[test]
+fn cleanup_traversal_prefix_boundary_and_dism_parser() {
+    let base = std::env::temp_dir().join(format!("wi-start-tool-clean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let outside = base.join("outside.txt");
+    std::fs::write(&outside, b"keep").unwrap();
+    std::fs::write(root.join("thumbcache_32.db"), b"12345").unwrap();
+    std::fs::write(sub.join("other.bin"), b"123").unwrap();
+
+    let canon_root = std::fs::canonicalize(&root).unwrap();
+    assert!(is_within_root(&canon_root, &root.join("thumbcache_32.db")));
+    assert!(!is_within_root(&canon_root, &root.join("..").join("outside.txt")));
+
+    assert_eq!(estimate_dir(&root, Some("thumbcache_")), 5);
+    assert_eq!(estimate_dir(&root, None), 8);
+
+    let outcome = clean_dir(&root, Some("thumbcache_")).unwrap();
+    assert_eq!(outcome.deleted_files, 1);
+    assert_eq!(outcome.deleted_bytes, 5);
+    assert!(root.exists(), "root directory must never be deleted");
+    assert!(sub.join("other.bin").exists(), "non-matching file must remain");
+    assert!(outside.exists(), "outside file must remain");
+
+    assert_eq!(
+        parse_dism_cleanup_recommended("Component Store Cleanup Recommended : Yes").unwrap(),
+        true
+    );
+    assert_eq!(
+        parse_dism_cleanup_recommended("Component Store Cleanup Recommended : No").unwrap(),
+        false
+    );
+    assert_eq!(
+        parse_dism_cleanup_recommended("Рекомендуется очистка хранилища компонентов: Да").unwrap(),
+        true
+    );
+    assert!(parse_dism_cleanup_recommended("unexpected output").is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cleanup_requires_separate_irreversible_confirmation() {
+    let catalog = sample_catalog();
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Absent);
+    let storage = MemoryStorage::new(None);
+    let plan = build_plan(&backend, &catalog, &["cleanup-user-temp".into()]).unwrap();
+    assert!(apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: false,
+        },
+    )
+    .is_err());
+    let log = apply_plan(
+        &backend,
+        &storage,
+        &catalog,
+        &plan,
+        Confirmations {
+            plan_confirmed: true,
+            irreversible_confirmed: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(log.operations[0].status, OperationStatus::Applied);
 }
