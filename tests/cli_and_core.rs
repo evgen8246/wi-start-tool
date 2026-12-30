@@ -1086,6 +1086,13 @@ fn hardware_json_parsing_formatting_and_cli_parse() {
     assert_eq!(report.inventory_errors, ["Signed driver inventory unavailable"]);
     let legacy = parse_hardware_json(r#"{"board":{"product":"Legacy board"}}"#).unwrap();
     assert!(legacy.devices.is_empty());
+    let singleton = parse_hardware_json(
+        r#"{"cpus":{"name":"Runner CPU"},"devices":{"instance_id":"PCI\\ONE","name":"One device"},"inventory_errors":"PnP detail unavailable"}"#,
+    )
+    .unwrap();
+    assert_eq!(singleton.cpus.len(), 1);
+    assert_eq!(singleton.devices.len(), 1);
+    assert_eq!(singleton.inventory_errors, ["PnP detail unavailable"]);
     assert!(is_generic_microsoft_driver("Microsoft"));
     assert!(!is_generic_microsoft_driver("NVIDIA"));
     let text = format_hardware_human(&report);

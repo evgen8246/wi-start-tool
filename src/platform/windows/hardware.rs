@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::core::{
     BoardInfo, CpuInfo, DiskInfo, DriverEntry, HardwareDevice, HardwareReport, InstalledDriver,
@@ -138,19 +138,46 @@ struct RawHardware {
     #[serde(default)]
     board: RawBoard,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     cpus: Vec<RawCpu>,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     ram: Vec<RawRam>,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     disks: Vec<RawDisk>,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     problem_devices: Vec<RawProblem>,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     key_drivers: Vec<RawDriver>,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     devices: Vec<RawDevice>,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     inventory_errors: Vec<String>,
+}
+
+fn deserialize_one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany<T> {
+        Many(Vec<T>),
+        One(T),
+        Null(()),
+    }
+
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::Many(values) => values,
+        OneOrMany::One(value) => vec![value],
+        OneOrMany::Null(()) => Vec::new(),
+    })
 }
 
 pub fn is_generic_microsoft_driver(provider: &str) -> bool {
