@@ -49,6 +49,10 @@
 .\wi-start-tool.exe scan
 .\wi-start-tool.exe scan --json
 
+# Проверка комплектующих и готовности драйверов (добавлено в main после v1.1.0; только чтение)
+.\wi-start-tool.exe hardware
+.\wi-start-tool.exe hardware --json
+
 # Построение плана (работает без интерактивного терминала)
 .\wi-start-tool.exe plan --select privacy-feedback-frequency,cleanup-user-temp --out .\plan.json
 
