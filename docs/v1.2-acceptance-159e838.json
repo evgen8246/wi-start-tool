@@ -1,0 +1,24 @@
+{
+  "candidate": "159e838",
+  "baseMain": "264b49e",
+  "mainBehind": 0,
+  "ciRun": 53053660744,
+  "artifact": 18367240311,
+  "sha256": "A4E7E57D9A9110540FBEE24AB437202789A25B10CB008E7DEB25A9E1A533D10A",
+  "authenticode": "NotSigned",
+  "rustTests": 58,
+  "onlineWua": "success, 0 updates on CI",
+  "guestSmoke": {
+    "hashMatched": true,
+    "plan": true,
+    "hardware": true
+  },
+  "firmwareGuard": {
+    "limitation": "Opaque or misleading filenames are not classified by this heuristic",
+    "scope": "explicit firmware, BIOS, UEFI labels in update titles and manual filenames",
+    "unitTests": "passed"
+  },
+  "previousGuiEvidenceCandidate": "cab9feb",
+  "dependenciesChanged": false,
+  "decision": "NO-GO"
+}
