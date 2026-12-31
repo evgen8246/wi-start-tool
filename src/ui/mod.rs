@@ -166,6 +166,8 @@ struct AppState {
     last_log: Option<RunLog>,
     rollback_confirmed: bool,
     log_text: String,
+    review_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    reboot_review: Vec<String>,
     interrupted_count: usize,
     interrupted_driver_logs: Vec<DriverLog>,
     installer_path_input: String,
@@ -186,6 +188,8 @@ struct AppState {
     selected_driver_updates: Vec<(String, u32)>,
     driver_plan: Option<DriverPlan>,
     driver_plan_confirmed: bool,
+    downloaded_intel: Option<(String, String)>,
+    download_rx: Option<Receiver<(String, Result<String,String>)>>,
     manual_driver_path_input: String,
     manual_driver_target: Option<String>,
     driver_queue_receiver: Option<Receiver<DriverQueueMessage>>,
@@ -196,7 +200,27 @@ struct AppState {
 impl AppState {
     fn new() -> Self {
         let storage = FileStorage::default_user_storage().ok();
-        let mut app = Self {
+        let mut app = Self::initial(storage);
+        app.refresh();
+        if let Some(storage) = &app.storage {
+            match storage.pending_reboots() {
+                Ok(logs) if !logs.is_empty() => {
+                    let storage = storage.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    app.review_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(probe_hardware().and_then(|report| recovery::review(&storage, &report)));
+                    });
+                }
+                Err(e) => app.reboot_review.push(e),
+                _ => {}
+            }
+        }
+        app
+    }
+
+    fn initial(storage: Option<FileStorage>) -> Self {
+        Self {
             dark_mode: false,
             tab: Tab::All,
             search: String::new(),
@@ -212,6 +236,8 @@ impl AppState {
             last_log: None,
             rollback_confirmed: false,
             log_text: String::new(),
+            review_rx: None,
+            reboot_review: Vec::new(),
             interrupted_count: 0,
             interrupted_driver_logs: Vec::new(),
             installer_path_input: String::new(),
@@ -232,14 +258,14 @@ impl AppState {
             selected_driver_updates: Vec::new(),
             driver_plan: None,
             driver_plan_confirmed: false,
+            downloaded_intel: None,
+            download_rx: None,
             manual_driver_path_input: String::new(),
             manual_driver_target: None,
             driver_queue_receiver: None,
             driver_queue_in_progress: false,
             status: String::new(),
-        };
-        app.refresh();
-        app
+        }
     }
 
     fn palette(&self) -> Palette {
@@ -424,6 +450,10 @@ impl AppState {
         match probe_hardware() {
             Ok(report) => {
                 self.hardware_json = serde_json::to_string_pretty(&report).ok();
+                if let Some(storage) = &self.storage {
+                    self.review_rx = None;
+                    self.reboot_review = recovery::review(storage, &report).unwrap_or_else(|e| vec![e]);
+                }
                 self.hardware = Some(report);
                 self.hardware_error = None;
                 self.driver_plan = None;
@@ -584,6 +614,14 @@ impl AppState {
                 return;
             }
         };
+        if let Some((id, file)) = &self.downloaded_intel {
+            use crate::platform::windows::vendor;
+            if file.eq_ignore_ascii_case(path) && (id != target_id || !vendor::supported(target)
+                || verified.sha256 != vendor::HASH) {
+                self.status = "Устройство или файл Intel изменились. Повторите выбор.".into();
+                return;
+            }
+        }
         let args = match resolve_silent_args(Path::new(path), &[]) {
             Ok((_, args)) => args,
             Err(error) => {
@@ -1496,6 +1534,9 @@ impl AppState {
         if let Some(result) = self.driver_search.clone() {
             self.render_driver_candidates(ui, p, &result);
         }
+        for line in &self.reboot_review {
+            ui.label(line);
+        }
         self.render_manual_driver_import(ui, p);
 
         if let Some(err) = &self.hardware_error {
@@ -2319,6 +2360,26 @@ impl AppState {
                         ui.selectable_value(&mut self.manual_driver_target, Some(id.clone()), label);
                     }
                 });
+            use crate::platform::windows::vendor;
+            if let Some(device) = self.hardware.as_ref().and_then(|h| h.devices.iter().find(|d|
+                Some(&d.instance_id) == self.manual_driver_target.as_ref() && vendor::supported(d))) {
+                ui.hyperlink_to("Intel AX210 · 24.60.0 · 45,2 МБ · условия лицензии", vendor::PAGE);
+                ui.label("Возможна перезагрузка. После проверки файл можно отдельно добавить в план.");
+                if ui.add_enabled(self.download_rx.is_none() && !self.driver_queue_in_progress,
+                    egui::Button::new("Принимаю условия Intel и подтверждаю загрузку для AX210")).clicked() {
+                    let device = device.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.download_rx = Some(rx);
+                    self.manual_driver_path_input.clear();
+                    self.status = "Загрузка и проверка пакета Intel…".into();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let result = vendor::download(&device);
+                        let _ = tx.send((device.instance_id, result));
+                        ctx.request_repaint();
+                    });
+                }
+            }
             let can_add = !self.manual_driver_path_input.trim().is_empty()
                 && self.manual_driver_target.is_some()
                 && !self.driver_queue_in_progress;
@@ -2360,6 +2421,33 @@ impl eframe::App for AppState {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_driver_search(ui.ctx());
         self.poll_driver_queue(ui.ctx());
+        if let Some(rx) = &self.review_rx {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
+                result => {
+                    self.review_rx = None;
+                    self.reboot_review = result.unwrap_or_else(|_| Err("Сверка прервана".into())).unwrap_or_else(|e| vec![e]);
+                }
+            }
+        }
+        if let Some(reply) = self.download_rx.as_ref().map(Receiver::try_recv) {
+            match reply {
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+                result => {
+                    self.download_rx = None;
+                    self.status = match result {
+                        Ok((id, Ok(path))) if self.manual_driver_target.as_ref() == Some(&id)
+                            && self.manual_driver_path_input.is_empty() && !self.driver_queue_in_progress => {
+                            self.downloaded_intel = Some((id, path.clone()));
+                            self.manual_driver_path_input = path;
+                            "Подпись и SHA-256 Intel проверены. Добавьте EXE в план.".into()
+                        }
+                        Ok((_, Ok(path))) => format!("Выбор изменился. Проверенный файл сохранён в {path}"),
+                        _ => "Загрузка не прошла проверку. Откройте официальную страницу Intel.".into(),
+                    };
+                }
+            }
+        }
         self.handle_dropped_files(ui.ctx());
         let p = self.palette();
         apply_visuals(ui.ctx(), p);
@@ -2417,3 +2505,8 @@ impl eframe::App for AppState {
             });
     }
 }
+
+mod recovery;
+
+#[cfg(test)]
+mod cloud_tests;

@@ -190,6 +190,15 @@ impl FileStorage {
     }
 
     pub fn find_interrupted_driver_logs(&self) -> Result<Vec<DriverLog>, String> {
+        Ok(self.driver_history()?.into_iter().filter(|l| l.finished_at_unix.is_none()).collect())
+    }
+
+    pub fn pending_reboots(&self) -> Result<Vec<DriverLog>, String> {
+        Ok(self.driver_history()?.into_iter().filter(|l| l.finished_at_unix.is_some()
+            && l.operations.iter().any(|op| op.reboot_required)).collect())
+    }
+
+    fn driver_history(&self) -> Result<Vec<DriverLog>, String> {
         let dir = self.root.join("driver-logs");
         if !dir.exists() {
             return Ok(Vec::new());
@@ -201,7 +210,7 @@ impl FileStorage {
                 continue;
             }
             if let Ok(log) = self.load_driver_log_file(&path) {
-                if log.finished_at_unix.is_none() {
+                if self.driver_log_path(&log.plan_id) == path {
                     interrupted.push(log);
                 }
             }

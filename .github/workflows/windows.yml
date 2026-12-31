@@ -23,6 +23,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Vendor transfer fixtures
+        shell: powershell
+        run: ./tests/vendor-fixtures.ps1
       - name: Build portable EXE
         run: cargo build --locked --release
 
@@ -73,6 +76,7 @@ jobs:
           }
 
       - name: Online WUA diagnostic
+        if: ${{ !cancelled() }}
         id: online
         timeout-minutes: 5
         continue-on-error: true
@@ -88,3 +92,27 @@ jobs:
           path: target/x86_64-pc-windows-msvc/release/wi-start-tool.exe
           if-no-files-found: error
           retention-days: 30
+
+  vendor-pages:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check public support pages without downloading installers
+        shell: pwsh
+        run: |
+          $pages = Select-String -Path src/core/vendor.rs -Pattern '^\s+url: "(https://[^"]+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          if ($pages.Count -ne 4) { throw 'Expected four support pages' }
+          $pages += 'https://www.intel.com/content/www/us/en/download/19351/924596/windows-10-and-windows-11-wi-fi-drivers-for-intel-wireless-adapters.html'
+          foreach ($page in $pages) {
+            try {
+              $response = Invoke-WebRequest -Uri $page -MaximumRedirection 0 -TimeoutSec 20 -SkipHttpErrorCheck
+              $status = [string]$response.StatusCode
+              if ($page -like '*/924596/*') {
+                $status += " model=$($response.Content.Contains('AX210')) hash=$($response.Content.Contains('BB12E73A4AB80B0A2CC61BC69AF9DB50C8DBA1F1D148F3F608645D1B68B2653A'))"
+              }
+            } catch { $status = "unavailable or redirected $($_.Exception.Response.StatusCode)" }
+            "$page $status" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }

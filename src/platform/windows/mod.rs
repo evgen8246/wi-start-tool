@@ -6,6 +6,7 @@ pub mod driver_security;
 pub mod hardware;
 pub mod installer;
 pub mod wua;
+pub mod vendor;
 
 pub struct WindowsProbe;
 

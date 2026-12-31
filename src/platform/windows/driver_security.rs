@@ -11,6 +11,7 @@ struct PowerShellRunner;
 impl DriverSecurityCommandRunner for PowerShellRunner {
     fn run(&self, script: &str) -> Result<String, String> {
         let output = std::process::Command::new("powershell.exe")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
             .map_err(|error| format!("failed to run Windows driver safety check: {error}"))?;
@@ -151,7 +152,7 @@ impl WindowsDriverSecurity {
         }
         let escaped_path = path.replace('\'', "''");
         let script = format!(
-            "$ErrorActionPreference='Stop'; $item=Get-Item -LiteralPath '{escaped_path}'; $signature=Get-AuthenticodeSignature -FilePath $item.FullName; $publisher=''; if ($signature.SignerCertificate) {{ $publisher=$signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) }}; [ordered]@{{ status=[string]$signature.Status; publisher=$publisher; sha256=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash }} | ConvertTo-Json -Compress"
+            "$ErrorActionPreference='Stop'; Import-Module Microsoft.PowerShell.Security -ErrorAction Stop; $item=Get-Item -LiteralPath '{escaped_path}'; $signature=Get-AuthenticodeSignature -FilePath $item.FullName; $publisher=''; if ($signature.SignerCertificate) {{ $publisher=$signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) }}; [ordered]@{{ status=[string]$signature.Status; publisher=$publisher; sha256=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash }} | ConvertTo-Json -Compress"
         );
         verify_signed_package_json(&runner.run(&script)?, expected_publisher)
     }

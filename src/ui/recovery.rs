@@ -1,0 +1,99 @@
+use crate::{
+    core::{DriverLog, HardwareReport},
+    storage::FileStorage,
+};
+
+pub(super) fn review(
+    storage: &FileStorage,
+    report: &HardwareReport,
+) -> Result<Vec<String>, String> {
+    let logs = storage.pending_reboots()?;
+    if logs.is_empty() {
+        return Ok(vec![]);
+    }
+    let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","([DateTimeOffset](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).ToUnixTimeSeconds()"]).output().map_err(|e|e.to_string())?;
+    let boot = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "Не удалось определить время запуска Windows")?;
+    Ok(compare(&logs, report, boot))
+}
+
+fn compare(logs: &[DriverLog], report: &HardwareReport, boot: u64) -> Vec<String> {
+    let mut lines = vec![];
+    for log in logs {
+        let Some(end) = log.finished_at_unix else {
+            continue;
+        };
+        for op in log.operations.iter().filter(|op| op.reboot_required) {
+            for id in &op.target_instance_ids {
+                let version = |devices: &[crate::core::HardwareDevice]| {
+                    devices
+                        .iter()
+                        .find(|d| d.instance_id.eq_ignore_ascii_case(id))
+                        .and_then(|d| d.installed_driver.as_ref())
+                        .map(|d| d.version.clone())
+                        .unwrap_or_default()
+                };
+                let old = version(&op.before);
+                let now = version(&report.devices);
+                let mut matches = report
+                    .devices
+                    .iter()
+                    .filter(|d| d.instance_id.eq_ignore_ascii_case(id));
+                let healthy = matches.next().is_some_and(|d| {
+                    d.problem_code == Some(0) && d.status.as_deref() == Some("OK")
+                }) && matches.next().is_none();
+                let state = if boot <= end {
+                    "ожидается перезагрузка"
+                } else if !healthy || now.is_empty() || !report.inventory_errors.is_empty() {
+                    "состояние не подтверждено"
+                } else if old.is_empty() {
+                    "обнаружен драйвер, исходная версия неизвестна"
+                } else if old == now {
+                    "версия не изменилась"
+                } else {
+                    "версия изменилась"
+                };
+                lines.push(format!(
+                    "Сверка после установки {} · {id} · {old} → {now} · {state}",
+                    log.plan_id
+                ));
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+fn boot_and_device_identity_are_required() {
+    use crate::core::*;
+    use crate::platform::windows::hardware::parse_hardware_json;
+    let report=parse_hardware_json(r#"{"devices":[{"instance_id":"pci1","status":"OK","problem_code":0,"installed_driver":{"version":"2"}}]}"#).unwrap();
+    let mut before = report.devices.clone();
+    before[0].installed_driver.as_mut().unwrap().version = "1".into();
+    let logs = [DriverLog {
+        schema_version: 1,
+        plan_id: "test".into(),
+        started_at_unix: 1,
+        finished_at_unix: Some(10),
+        restore_point_sequence: Some(1),
+        operations: vec![DriverOperation {
+            update_id: "update".into(),
+            revision: 1,
+            source: DriverSource::WindowsUpdate,
+            target_instance_ids: vec!["PCI1".into(), "PCI2".into()],
+            status: DriverOperationStatus::Succeeded,
+            file_sha256: vec![],
+            hresult: Some(0),
+            reboot_required: true,
+            reason: None,
+            before,
+            after: vec![],
+        }],
+    }];
+    assert!(compare(&logs, &report, 9)[0].contains("ожидается"));
+    let lines = compare(&logs, &report, 11);
+    assert!(lines[0].contains("1 → 2 · версия изменилась"));
+    assert!(lines[1].contains("не подтверждено"));
+}

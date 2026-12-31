@@ -243,6 +243,7 @@ struct PowerShellRunner;
 impl WuaCommandRunner for PowerShellRunner {
     fn run(&self, script: &str) -> Result<String, String> {
         let output = std::process::Command::new("powershell.exe")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
             .map_err(|error| format!("failed to run Windows Update search: {error}"))?;
@@ -432,7 +433,7 @@ function Get-DriverEntries($update) {
     return @($update.WindowsDriverUpdateEntries | ForEach-Object {
       [ordered]@{
         instance_id = ''
-        hardware_ids = if ($_.DriverHardwareID) { @([string]$_.DriverHardwareID) } else { @() }
+        hardware_ids = @(if ($_.DriverHardwareID) { [string]$_.DriverHardwareID })
         class = AsString $_.DriverClass
         model = AsString $_.DriverModel
         provider = AsString $_.DriverProvider
@@ -455,9 +456,9 @@ function Convert-Update($update) {
   $reboot = $null
   try {
     $reboot = switch ([int]$update.InstallationBehavior.RebootBehavior) {
-      0 { 'may_request' }
+      0 { 'never' }
       1 { 'required' }
-      2 { 'user_input' }
+      2 { 'may_request' }
       default { $null }
     }
   } catch { }

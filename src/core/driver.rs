@@ -679,6 +679,7 @@ pub fn device_uses_generic_microsoft_driver(device: &HardwareDevice) -> bool {
 
 pub fn reboot_behavior_label(value: Option<&str>) -> &'static str {
     match value {
+        Some("never") => "не нужна",
         Some("required") => "нужна",
         Some("may_request") => "может потребоваться",
         Some("user_input") => "возможен запрос пользователя",

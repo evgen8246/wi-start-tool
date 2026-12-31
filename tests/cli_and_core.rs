@@ -1123,3 +1123,31 @@ fn hardware_json_parsing_formatting_and_cli_parse() {
         Command::Hardware { json: true }
     );
 }
+
+#[test]
+fn driver_process_exit_leaves_visible_lock_and_journal() {
+    const KEY: &str = "WI_TEST_CRASH_ROOT";
+    if let Some(dir) = std::env::var_os(KEY) {
+        let storage = FileStorage::new(dir.into());
+        let _lock = storage.acquire_driver_lock().unwrap();
+        storage.save_driver_log(&DriverLog {
+            schema_version: DRIVER_LOG_SCHEMA_VERSION,
+            plan_id: "interrupted-driver".into(),
+            started_at_unix: 1,
+            finished_at_unix: None,
+            restore_point_sequence: Some(12),
+            operations: vec![],
+        }).unwrap();
+        std::process::exit(42);
+    }
+    let dir = std::env::temp_dir().join(format!("wi-interrupt-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "driver_process_exit_leaves_visible_lock_and_journal"])
+        .env(KEY, &dir).status().unwrap();
+    assert_eq!(result.code(), Some(42));
+    let storage = FileStorage::new(dir.clone());
+    assert!(storage.acquire_driver_lock().is_err());
+    assert_eq!(storage.find_interrupted_driver_logs().unwrap()[0].restore_point_sequence, Some(12));
+    std::fs::remove_dir_all(dir).unwrap();
+}
