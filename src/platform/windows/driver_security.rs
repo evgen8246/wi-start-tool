@@ -10,9 +10,12 @@ struct PowerShellRunner;
 
 impl DriverSecurityCommandRunner for PowerShellRunner {
     fn run(&self, script: &str) -> Result<String, String> {
+        let command = format!(
+            "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); try {{ & {{ {script} }} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+        );
         let output = std::process::Command::new("powershell.exe")
             .env_remove("PSModulePath")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
             .output()
             .map_err(|error| format!("failed to run Windows driver safety check: {error}"))?;
         if !output.status.success() {
@@ -137,7 +140,7 @@ impl WindowsDriverSecurity {
         }
         let escaped = description.replace('\'', "''");
         let script = format!(
-            "$ErrorActionPreference='Stop'; $before=@(Get-CimInstance -Namespace root/default -ClassName SystemRestore | Select-Object -ExpandProperty SequenceNumber); Checkpoint-Computer -Description '{escaped}' -RestorePointType MODIFY_SETTINGS; $after=@(Get-CimInstance -Namespace root/default -ClassName SystemRestore | Where-Object {{ $_.Description -eq '{escaped}' -and $before -notcontains $_.SequenceNumber }} | Select-Object SequenceNumber,Description); ConvertTo-Json -InputObject @($after) -Compress"
+            "$ErrorActionPreference='Stop'; $before=@(Get-CimInstance -Namespace root/default -ClassName SystemRestore | Select-Object -ExpandProperty SequenceNumber); Checkpoint-Computer -Description '{escaped}' -RestorePointType MODIFY_SETTINGS -WarningVariable restoreWarnings -WarningAction SilentlyContinue; $after=@(Get-CimInstance -Namespace root/default -ClassName SystemRestore | Where-Object {{ $_.Description -eq '{escaped}' -and $before -notcontains $_.SequenceNumber }} | Select-Object SequenceNumber,Description); if ($after.Count -eq 0 -and $restoreWarnings) {{ throw ($restoreWarnings -join ' ') }}; ConvertTo-Json -InputObject @($after) -Compress"
         );
         let output = runner.run(&script)?;
         parse_new_restore_point(&[], &output, description)
@@ -242,5 +245,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.sequence, 51);
         assert!(runner.0.borrow().contains("plan''s restore point"));
+        assert!(runner.0.borrow().contains("-WarningAction SilentlyContinue"));
+        assert!(runner.0.borrow().contains("throw ($restoreWarnings -join ' ')"));
     }
 }
