@@ -1,0 +1,48 @@
+{
+  "candidate": "cab9feb",
+  "exeSha256": "DB40DBBDF22F8E3E57FA69091FD4E7CE2284535E94B830D479B232D7333FAD0C",
+  "guest": "Windows 11 Pro x64 26H2 26300.10251",
+  "method": "PowerShell Direct and interactive Windows UI Automation via existing VMConnect; no screen capture",
+  "rights": {
+    "elevated": false,
+    "blocked": true,
+    "inventoryUnchanged": true,
+    "deviceCount": 63,
+    "stages": [
+      "ValidatingPlan"
+    ]
+  },
+  "source": {
+    "validSignatureAccepted": true,
+    "hashMismatchRejected": true,
+    "wrongPublisherRejected": true,
+    "queueSkipped": true,
+    "restoreNotCalled": true,
+    "installationInvoked": false,
+    "guardedBackend": true,
+    "beforeCount": 67,
+    "afterCount": 67,
+    "driverStatusDifferences": 0,
+    "displayNameDifferences": 3
+  },
+  "gui": {
+    "themes": true,
+    "navigation": true,
+    "planConfirmation": true,
+    "applyDisabledBeforeConfirmation": true,
+    "reversibleApplyRollback": true,
+    "installerImportCount": 2,
+    "installerQueueCancelled": true,
+    "mixedApplyRollback": true,
+    "neighborPreserved": true,
+    "originalRegistryRestored": true,
+    "recoveryWarnings": true,
+    "recoveryFixture": true,
+    "screenCapture": false
+  },
+  "limitations": [
+    "Visual appearance and pixel contrast not checked",
+    "Driver source refusal used a guarded backend with a signed non-driver fixture",
+    "Applicable WUA installation and real driver import remain untested"
+  ]
+}
