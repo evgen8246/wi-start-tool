@@ -1,0 +1,36 @@
+{
+  "candidate": "cab9feb",
+  "guest": "Windows 11 Pro x64 26H2 26300.10251",
+  "checkpoint": "WI-before-20261231-230623-304",
+  "permission": "Microsoft Store source agreements and region transmission authorized for test VM only",
+  "allUsers": {
+    "Getstarted": 0,
+    "Copilot": 0
+  },
+  "provisioned": {
+    "Getstarted": 0,
+    "Copilot": 0
+  },
+  "sourceUpdateExit": 0,
+  "controlSearch": "Windows Terminal found",
+  "searches": [
+    {
+      "query": "Copilot",
+      "result": "GitHub Copilot and GitHub Copilot CLI only"
+    },
+    {
+      "query": "Tips",
+      "result": "No package found"
+    },
+    {
+      "query": "9NHT9RB2F4HD",
+      "result": "No package found"
+    },
+    {
+      "query": "9WZDNCRDTBJJ",
+      "result": "No package found"
+    }
+  ],
+  "installed": false,
+  "limitation": "Availability observed in current guest and Store source only; no region changes made"
+}
