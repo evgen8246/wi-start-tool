@@ -60,6 +60,7 @@ fn compare(logs: &[DriverLog], report: &HardwareReport, boot: u64) -> Vec<String
                 };
                 let old = version(&op.before);
                 let now = version(&report.devices);
+                let recorded = version(&op.after);
                 let mut matches = report
                     .devices
                     .iter()
@@ -69,7 +70,9 @@ fn compare(logs: &[DriverLog], report: &HardwareReport, boot: u64) -> Vec<String
                 }) && matches.next().is_none();
                 let state = if boot <= end {
                     "ожидается перезагрузка"
-                } else if !healthy || now.is_empty() || !report.inventory_errors.is_empty() {
+                } else if !healthy || now.is_empty() || !report.inventory_errors.is_empty()
+                    || recorded.is_empty() || recorded == old || now != recorded
+                {
                     "состояние не подтверждено"
                 } else if old.is_empty() {
                     "обнаружен драйвер, исходная версия неизвестна"
@@ -112,11 +115,14 @@ fn boot_and_device_identity_are_required() {
             reboot_required: true,
             reason: None,
             before,
-            after: vec![],
+            after: report.devices.clone(),
         }],
     }];
     assert!(compare(&logs, &report, 9)[0].contains("ожидается"));
     let lines = compare(&logs, &report, 11);
     assert!(lines[0].contains("1 → 2 · версия изменилась"));
     assert!(lines[1].contains("не подтверждено"));
+    let mut different = report.clone();
+    different.devices[0].installed_driver.as_mut().unwrap().version = "3".into();
+    assert!(compare(&logs, &different, 11)[0].contains("состояние не подтверждено"));
 }
