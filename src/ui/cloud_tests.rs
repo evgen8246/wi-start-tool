@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn interrupted_driver_queue_displays_recovery_and_lock_warning() {
+    let root = std::env::temp_dir().join(format!(
+        "wi-ui-recovery-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("active.lock"), "test lock").unwrap();
+    let mut app = AppState::initial(None);
+    app.storage = Some(FileStorage::new(root.clone()));
+    app.interrupted_count = 1;
+    app.interrupted_driver_logs.push(DriverLog {
+        schema_version: crate::core::DRIVER_LOG_SCHEMA_VERSION,
+        plan_id: "test-plan".into(),
+        started_at_unix: 1,
+        finished_at_unix: None,
+        restore_point_sequence: None,
+        operations: Vec::new(),
+    });
+    let ctx = egui::Context::default();
+    let palette = app.palette();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_summary_sidebar(ui, palette);
+    });
+    output.textures_delta.clear();
+    let contains = |part: &str| {
+        output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text().contains(part))
+        })
+    };
+    assert!(contains("Незавершённых запусков"));
+    assert!(contains("Незавершённых очередей драйверов"));
+    assert!(contains("active.lock"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn dashboard_content_is_visible_below_the_filter_bar() {
     use crate::core::{ActionScan, SystemInfo};
 
@@ -40,6 +80,21 @@ fn dashboard_content_is_visible_below_the_filter_bar() {
         };
         let mut output = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut frame));
         output.textures_delta.clear();
+        let card_rects: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.fill == app.palette().card
+                        && (shape.rect.height() - 144.0).abs() < 0.1 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(card_rects.len() >= 2);
+        assert!(card_rects.iter().all(|rect| rect.width() == card_rects[0].width()));
         let labels = ["Оценка очистки", first_action.as_str(), "Построить план"];
         for label in labels {
             let visible = output.shapes.iter().any(|clipped| {

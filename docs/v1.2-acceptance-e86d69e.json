@@ -18,7 +18,41 @@
     "installedInfAccepted": true
   },
   "limitations": [
-    "No applicable WUA package installed",
-    "Interactive v1.1 journal compatibility remains open"
-  ]
+    "Applicable WUA package not installed",
+    "GUI interruption and installer scenarios remain open",
+    "Signed MSI and EXE not tested"
+  ],
+  "cliCompatibility": {
+    "originalLogUnchanged": true,
+    "offline": true,
+    "candidateRolledBack": true,
+    "registrySequence": [
+      1,
+      0,
+      1
+    ],
+    "releasedApplied": true
+  },
+  "mixedPlan": {
+    "neighborPreserved": true,
+    "offline": true,
+    "registrySequence": [
+      1,
+      0,
+      1
+    ],
+    "fixtureRemoved": true,
+    "irreversibleSkipped": 1
+  },
+  "failures": {
+    "stalePlanBlocked": true,
+    "journalFailureBlocked": true,
+    "lockBlocked": true,
+    "settingUnchanged": true
+  },
+  "automatedUiTests": {
+    "recoveryWarningRendered": true,
+    "windowInteractionVerified": false,
+    "equalCardSizes": true
+  }
 }
