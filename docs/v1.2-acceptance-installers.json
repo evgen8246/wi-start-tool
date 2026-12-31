@@ -1,0 +1,40 @@
+{
+  "candidate": "af273f5",
+  "method": "WindowsInstallerBackend and core installer queue, temporary Windows probe",
+  "guest": "Windows 11 Pro x64 26H2 26300.10251",
+  "checkpoint": "WI-before-20261231-220104-843",
+  "screenCapture": false,
+  "publishers": [
+    "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+  ],
+  "sha256": [
+    "958838ff55091e1c8705d89efed0cc7e8245a3a6ef6c0ccfae20015227108ad8",
+    "7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835"
+  ],
+  "cancelled": true,
+  "changedFileRejected": true,
+  "operations": [
+    {
+      "exit": 0,
+      "reason": null,
+      "reboot": false,
+      "status": "Applied",
+      "verified": "registered: PowerShell 7-x64"
+    },
+    {
+      "exit": 0,
+      "reason": null,
+      "reboot": false,
+      "status": "Applied",
+      "verified": "registered: Microsoft Visual C++ 2022 X64 Additional Runtime - 14.52.37025, Microsoft Visual C++ 2022 X64 Minimum Runtime - 14.52.37025, Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025"
+    }
+  ],
+  "pwshInstalled": true,
+  "vcRegisteredCount": 1,
+  "reboot": false,
+  "limitations": [
+    "GUI import not exercised",
+    "OS error 50 not reproduced"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "baseCandidate": "af273f5",
+  "fix": "cab9feb",
+  "guest": "Windows 11 Pro x64 26H2 26300.10251",
+  "checkpoint": "WI-before-20261231-220726-886",
+  "method": "WindowsDriverSecurity.create_restore_point via temporary Windows probe",
+  "disabledCommandSucceeded": true,
+  "reenableCommandSucceeded": true,
+  "pointsBefore": 3,
+  "pointsAfter": 3,
+  "blocked": true,
+  "frequencyWarningObserved": true,
+  "utf8Verified": true,
+  "limitations": [
+    "Protection state not independently verified",
+    "Full driver queue and GUI not exercised"
+  ],
+  "positiveProbe": {
+    "restoreCreated": true,
+    "sequence": 4,
+    "signatureValid": true,
+    "frequencyRestored": true
+  }
+}
