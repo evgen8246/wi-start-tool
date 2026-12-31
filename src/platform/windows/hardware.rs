@@ -175,8 +175,35 @@ fn deserialize_compatible_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D:
 where
     D: Deserializer<'de>,
 {
-    deserialize_one_or_many(deserializer)
+    let value = serde_json::Value::deserialize(deserializer)?;
+    parse_compatible_ids(value)
         .map_err(|error| serde::de::Error::custom(format!("compatible_ids: {error}")))
+}
+
+fn parse_compatible_ids(value: serde_json::Value) -> Result<Vec<String>, String> {
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(value) => Ok(vec![value]),
+        serde_json::Value::Array(values) => values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                parse_compatible_ids(value).map_err(|error| format!("invalid list item {index}: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|nested| nested.into_iter().flatten().collect()),
+        serde_json::Value::Object(mut values) => {
+            let wrapped = values
+                .remove("value")
+                .or_else(|| values.remove("Value"));
+            match wrapped {
+                Some(serde_json::Value::String(value)) if values.is_empty() => Ok(vec![value]),
+                Some(other) => Err(format!("unexpected wrapped value: {other}")),
+                None => Err(format!("unexpected object value: {}", serde_json::Value::Object(values))),
+            }
+        }
+        other => Err(format!("expected string or singleton object, got {other}")),
+    }
 }
 
 fn deserialize_inventory_errors<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -462,7 +489,7 @@ $devices = @($pnp | Where-Object { $_.Present } | ForEach-Object {
   $id = AsStr $_.PNPDeviceID
   $driver = $signed[$id]
   $hardware = if ($_.HardwareID) { @($_.HardwareID | ForEach-Object { [string]$_ }) } else { @() }
-  $compatible = if ($_.CompatibleID) { @($_.CompatibleID | ForEach-Object { [string]$_ }) } else { @() }
+  [string[]]$compatible = if ($_.CompatibleID) { @($_.CompatibleID | ForEach-Object { [string]$_ }) } else { @() }
   $installed = if ($driver) {
     [ordered]@{
       provider     = AsStr $driver.DriverProviderName

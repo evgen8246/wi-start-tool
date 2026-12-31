@@ -1094,6 +1094,11 @@ fn hardware_json_parsing_formatting_and_cli_parse() {
     assert_eq!(singleton.devices.len(), 1);
     assert_eq!(singleton.devices[0].hardware_ids, ["PCI\\ONE"]);
     assert_eq!(singleton.inventory_errors, ["PnP detail unavailable"]);
+    let wrapped_compatible = parse_hardware_json(
+        r#"{"devices":{"instance_id":"PCI\\ONE","name":"One device","compatible_ids":{"Value":"PCI\\COMPATIBLE"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(wrapped_compatible.devices[0].compatible_ids, ["PCI\\COMPATIBLE"]);
     let malformed = r#"{"devices":{"instance_id":"PCI\\ONE","name":"One device","hardware_ids":{"value":"PCI\\ONE"}}}"#;
     let error = parse_hardware_json(malformed).unwrap_err().to_string();
     assert!(error.contains("hardware_ids"), "unexpected error: {error}");
