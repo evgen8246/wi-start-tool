@@ -1,0 +1,24 @@
+{
+  "candidate": "fed0efd",
+  "baseMain": "264b49e",
+  "mainBehind": 0,
+  "ciRun": 53054926169,
+  "artifact": 18366083726,
+  "sha256": "E9F90574BA31D7E53DBA231F21A8F999271703EACD420F00ED09E50BF8721938",
+  "authenticode": "NotSigned",
+  "rustOfflineTests": 59,
+  "onlineWua": "success, 0 updates on CI",
+  "guestSmoke": { "hashMatched": true, "plan": true, "hardware": true },
+  "installerSignatureProbe": {
+    "method": "WindowsInstallerBackend with execution-blocking adapter",
+    "signedStatus": "Valid",
+    "unsignedStatus": "NotSigned",
+    "signedAccepted": true,
+    "unsignedRejected": true,
+    "changedRejected": true,
+    "executionBlocked": true
+  },
+  "previousGuiEvidenceCandidate": "cab9feb",
+  "dependenciesChanged": false,
+  "decision": "NO-GO"
+}
