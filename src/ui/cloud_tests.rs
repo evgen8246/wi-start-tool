@@ -34,10 +34,14 @@ fn hardware_tab_themes_keyboard_progress_and_failure() {
         }
         assert!(ctx.memory(|m| m.focused().is_some()));
         assert!(!app.driver_plan_confirmed);
+        app.driver_plan_confirmed = true;
         tx.send(DriverQueueMessage::Completed(Err("blocked-test".into())))
             .unwrap();
         app.poll_driver_queue(&ctx);
         assert!(!app.driver_queue_in_progress);
+        assert!(!app.driver_plan_confirmed);
+        app.start_driver_queue(&ctx);
+        assert!(app.driver_queue_receiver.is_none());
         assert!(app.status.contains("blocked-test"));
     }
 }

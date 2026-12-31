@@ -2346,7 +2346,10 @@ impl AppState {
             ui.label(RichText::new("Скачайте EXE только с официальной страницы. Пакет привязывается к одному устройству и проходит проверку подписи, издателя, SHA-256, тихих аргументов и точки восстановления.").size(11.0).color(p.text_muted));
             ui.horizontal_wrapped(|ui| {
                 for page in crate::core::VENDOR_SUPPORT_PAGES {
-                    ui.hyperlink_to(format!("{} support", page.display_name), page.url);
+                    ui.hyperlink_to(page.display_name, page.url);
+                    if ui.small_button(format!("Копировать ссылку {}", page.display_name)).clicked() {
+                        ui.ctx().copy_text(page.url.to_string());
+                    }
                 }
             });
             ui.horizontal(|ui| {
