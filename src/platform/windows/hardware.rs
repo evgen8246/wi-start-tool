@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 
 use crate::core::{
     BoardInfo, CpuInfo, DiskInfo, DriverEntry, HardwareDevice, HardwareReport, InstalledDriver,
@@ -166,21 +166,26 @@ struct RawHardware {
 fn deserialize_one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: DeserializeOwned,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany<T> {
-        Many(Vec<T>),
-        One(T),
-        Null(()),
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(values) => values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                serde_json::from_value(value).map_err(|error| {
+                    serde::de::Error::custom(format!("invalid list item {index}: {error}"))
+                })
+            })
+            .collect(),
+        value => serde_json::from_value(value)
+            .map(|value| vec![value])
+            .map_err(|error| {
+                serde::de::Error::custom(format!("invalid singleton item: {error}"))
+            }),
     }
-
-    Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::Many(values) => values,
-        OneOrMany::One(value) => vec![value],
-        OneOrMany::Null(()) => Vec::new(),
-    })
 }
 
 pub fn is_generic_microsoft_driver(provider: &str) -> bool {
