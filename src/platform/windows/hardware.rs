@@ -76,7 +76,7 @@ struct RawProblem {
     #[serde(default)]
     instance_id: String,
     #[serde(default)]
-    #[serde(deserialize_with = "deserialize_one_or_many")]
+    #[serde(deserialize_with = "deserialize_hardware_ids")]
     hardware_ids: Vec<String>,
 }
 
@@ -123,10 +123,10 @@ struct RawDevice {
     #[serde(default)]
     manufacturer: String,
     #[serde(default)]
-    #[serde(deserialize_with = "deserialize_one_or_many")]
+    #[serde(deserialize_with = "deserialize_hardware_ids")]
     hardware_ids: Vec<String>,
     #[serde(default)]
-    #[serde(deserialize_with = "deserialize_one_or_many")]
+    #[serde(deserialize_with = "deserialize_compatible_ids")]
     compatible_ids: Vec<String>,
     #[serde(default)]
     status: Option<String>,
@@ -159,8 +159,32 @@ struct RawHardware {
     #[serde(deserialize_with = "deserialize_one_or_many")]
     devices: Vec<RawDevice>,
     #[serde(default)]
-    #[serde(deserialize_with = "deserialize_one_or_many")]
+    #[serde(deserialize_with = "deserialize_inventory_errors")]
     inventory_errors: Vec<String>,
+}
+
+fn deserialize_hardware_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_one_or_many(deserializer)
+        .map_err(|error| serde::de::Error::custom(format!("hardware_ids: {error}")))
+}
+
+fn deserialize_compatible_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_one_or_many(deserializer)
+        .map_err(|error| serde::de::Error::custom(format!("compatible_ids: {error}")))
+}
+
+fn deserialize_inventory_errors<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_one_or_many(deserializer)
+        .map_err(|error| serde::de::Error::custom(format!("inventory_errors: {error}")))
 }
 
 fn deserialize_one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
