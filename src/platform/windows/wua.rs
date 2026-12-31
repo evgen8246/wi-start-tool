@@ -303,10 +303,11 @@ impl WindowsUpdateBackend {
         let script = format!(
             "$ErrorActionPreference='Stop'; $wantedId='{}'; $wantedRevision={}; $targets=@('{}' | ConvertFrom-Json); $expectedEula='{}'; \
              function Has-Firmware($u) {{ foreach ($e in $u.WindowsDriverUpdateEntries) {{ if ([string]$e.DriverClass -eq 'Firmware' -or [string]$e.DriverHardwareID -like 'UEFI\\RES_*') {{ return $true }} }}; foreach ($c in $u.BundledUpdates) {{ if (Has-Firmware $c) {{ return $true }} }}; return $false }}; \
-             function Get-Manifest($u) {{ if ($u.BundledUpdates.Count -gt 0) {{ foreach ($c in $u.BundledUpdates) {{ Get-Manifest $c }}; return }}; if (-not $u.IsDownloaded) {{ throw 'A leaf update is missing from the WUA cache.' }}; $copies=@(); foreach ($n in 1..2) {{ $dir=Join-Path ([IO.Path]::GetTempPath()) ('wi-wua-' + [guid]::NewGuid()); $null=New-Item -ItemType Directory -Path $dir; try {{ $null=$u.CopyFromCache($dir,$false); $files=@(Get-ChildItem -LiteralPath $dir -Recurse -Force -File | Sort-Object FullName); if ($files.Count -eq 0) {{ throw 'CopyFromCache returned no files.' }}; $manifest=@(foreach ($f in $files) {{ $sig=Get-AuthenticodeSignature -LiteralPath $f.FullName; if ([string]$sig.Status -ne 'Valid') {{ throw ('Invalid package signature: ' + $f.Name) }}; [ordered]@{{ id=[string]$u.Identity.UpdateID; revision=[int]$u.Identity.RevisionNumber; path=$f.FullName.Substring($dir.Length+1); bytes=[long]$f.Length; sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash }} }}); $copies += ,$manifest }} finally {{ Remove-Item -LiteralPath $dir -Recurse -Force }} }}; $left=ConvertTo-Json -InputObject @($copies[0]) -Depth 8 -Compress; $right=ConvertTo-Json -InputObject @($copies[1]) -Depth 8 -Compress; if ($left -cne $right) {{ throw 'Repeated WUA cache exports differ.' }}; $copies[0] }}; \
+             function Get-Manifest($u) {{ if ($u.BundledUpdates.Count -gt 0) {{ foreach ($c in $u.BundledUpdates) {{ Get-Manifest $c }}; return }}; if (-not $u.IsDownloaded) {{ throw 'A leaf update is missing from the WUA cache.' }}; $copies=@(); foreach ($n in 1..2) {{ $dir=Join-Path ([IO.Path]::GetTempPath()) ('wi-wua-' + [guid]::NewGuid()); $null=New-Item -ItemType Directory -Path $dir; try {{ $null=$u.CopyFromCache($dir,$false); $files=@(Get-ChildItem -LiteralPath $dir -Recurse -Force -File | Sort-Object FullName); if ($files.Count -eq 0) {{ throw 'CopyFromCache returned no files.' }}; Assert-DriverCatalog $dir $files; $manifest=@(foreach ($f in $files) {{ [ordered]@{{ id=[string]$u.Identity.UpdateID; revision=[int]$u.Identity.RevisionNumber; path=$f.FullName.Substring($dir.Length+1); bytes=[long]$f.Length; sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash }} }}); $copies += ,$manifest }} finally {{ Remove-Item -LiteralPath $dir -Recurse -Force }} }}; $left=ConvertTo-Json -InputObject @($copies[0]) -Depth 8 -Compress; $right=ConvertTo-Json -InputObject @($copies[1]) -Depth 8 -Compress; if ($left -cne $right) {{ throw 'Repeated WUA cache exports differ.' }}; $copies[0] }}; \
              $session=New-Object -ComObject Microsoft.Update.Session; $searcher=$session.CreateUpdateSearcher(); $searcher.ServerSelection=2; $searcher.Online=$true; $found=$searcher.Search(\"IsInstalled=0 and Type='Driver'\"); $matches=@(foreach ($u in $found.Updates) {{ if ([string]$u.Identity.UpdateID -ieq $wantedId -and [int]$u.Identity.RevisionNumber -eq $wantedRevision) {{ $u }} }}); if ($matches.Count -ne 1) {{ throw 'The confirmed update revision is no longer uniquely applicable.' }}; $update=$matches[0]; if (Has-Firmware $update) {{ throw 'Firmware updates are blocked.' }}; if (-not $update.EulaAccepted) {{ if ([string]::IsNullOrWhiteSpace($expectedEula) -or [string]$update.EulaText -cne $expectedEula) {{ throw 'The confirmed update licence changed or is unavailable.' }}; $update.AcceptEula() }}; if (-not $update.IsDownloaded) {{ $downloadSet=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$downloadSet.Add($update); $downloader=$session.CreateUpdateDownloader(); $downloader.Updates=$downloadSet; $downloadResult=$downloader.Download(); if ([int]$downloadResult.ResultCode -ne 2) {{ throw ('WUA download failed with result ' + [int]$downloadResult.ResultCode) }} }}; $hashes=@(Get-Manifest $update | ForEach-Object {{ $_.sha256 }}); $set=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$set.Add($update); $installer=$session.CreateUpdateInstaller(); $installer.Updates=$set; $result=$installer.Install(); $item=$result.GetUpdateResult(0); $hresult=[int]$item.HResult; $after=@(foreach ($id in $targets) {{ $d=Get-CimInstance Win32_PnPSignedDriver | Where-Object {{ [string]$_.DeviceID -ieq [string]$id }} | Select-Object -First 1; $p=@(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object {{ $_.Present -and [string]$_.PNPDeviceID -ieq [string]$id }}); if ($d) {{ [ordered]@{{ instance_id=[string]$d.DeviceID; status=if ($p.Count -eq 1) {{ $p[0].Status }} else {{ $null }}; problem_code=if ($p.Count -eq 1) {{ $p[0].ConfigManagerErrorCode }} else {{ $null }}; provider=[string]$d.DriverProviderName; version=[string]$d.DriverVersion; date=if ($d.DriverDate) {{ ([datetime]$d.DriverDate).ToString('yyyy-MM-dd') }} else {{ '' }}; inf_name=[string]$d.InfName; manufacturer=[string]$d.Manufacturer }} }} }}); [ordered]@{{ result_code=[int]$result.ResultCode; hresult=$hresult; reboot_required=([bool]$result.RebootRequired -or [bool]$item.RebootRequired); file_sha256=$hashes; after=$after }} | ConvertTo-Json -Depth 12 -Compress",
             candidate.identity.update_id, candidate.identity.revision, target_json, expected_eula
         );
+        let script = format!("{}\n{}", include_str!("catalog_verify.ps1"), script);
         let raw = runner.run(&script)?;
         parse_wua_install_json(&raw, targets)
     }
@@ -500,6 +501,16 @@ $updates = @(foreach ($update in $result.Updates) { Convert-Update $update })
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn catalog_verifier_compiles_and_rejects_empty_export() {
+        let script = format!(
+            "$ErrorActionPreference='Stop';\n{}\ntry {{ Assert-DriverCatalog '.' @(); throw 'Unexpected success' }} catch {{ if ($_.Exception.Message -ne 'Driver export lacks INF or catalog') {{ throw }}; 'rejected' }}",
+            include_str!("catalog_verify.ps1")
+        );
+        assert_eq!(PowerShellRunner.run(&script).unwrap().trim(), "rejected");
+    }
+
     struct FixtureRunner {
         result: Result<String, String>,
         script: std::sync::Mutex<String>,
@@ -645,6 +656,10 @@ mod tests {
         assert!(script.contains("RevisionNumber"));
         assert!(script.contains("CopyFromCache"));
         assert!(script.contains("Get-AuthenticodeSignature"));
+        assert!(script.contains("CryptCATAdminCalcHashFromFileHandle2"));
+        assert!(script.contains("CryptCATGetMemberInfo"));
+        assert!(script.find("Assert-DriverCatalog $dir $files").unwrap()
+            < script.find("CreateUpdateInstaller").unwrap());
         assert!(script.contains("CreateUpdateInstaller"));
         assert!(script.contains("EulaAccepted"));
         assert!(script.contains("terms ''accepted''"));
