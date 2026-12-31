@@ -773,6 +773,10 @@ where
                 continue;
             }
         };
+        if publisher.as_deref().is_none_or(|value| value.trim().is_empty()) {
+            skipped.push((req.path.clone(), "installer signature is missing or invalid".into()));
+            continue;
+        }
         items.push(PlanItem {
             action_id: format!("install:{}", req.path),
             order: items.len() as u32,
@@ -870,7 +874,7 @@ where
             continue;
         }
 
-        let (current_sha, _) = match backend.inspect_file(path) {
+        let (current_sha, current_publisher) = match backend.inspect_file(path) {
             Ok(info) => info,
             Err(err) => {
                 log.operations.push(OperationResult {
@@ -887,20 +891,30 @@ where
             }
         };
 
-        if let Some(expected) = item.installer_sha256.as_deref() {
-            if !expected.eq_ignore_ascii_case(&current_sha) {
-                log.operations.push(OperationResult {
-                    action_id: item.action_id.clone(),
-                    status: OperationStatus::Skipped,
-                    reason: Some("file identity mismatch: file changed after planning".to_string()),
-                    exit_code: None,
-                    reboot_required: false,
-                    previous_value: None,
-                    verified_state: None,
-                });
-                storage.save_log(&log)?;
-                continue;
+        let identity_error = match (item.installer_sha256.as_deref(), item.publisher.as_deref()) {
+            (Some(expected), Some(publisher)) if !publisher.trim().is_empty() => {
+                if !expected.eq_ignore_ascii_case(&current_sha) {
+                    Some("file identity mismatch: file changed after planning".to_string())
+                } else {
+                    super::driver::validate_installer_signature(
+                        current_publisher.is_some(), current_publisher.as_deref(), publisher,
+                    ).err()
+                }
             }
+            _ => Some("installer plan has no verified hash or publisher".to_string()),
+        };
+        if let Some(reason) = identity_error {
+            log.operations.push(OperationResult {
+                action_id: item.action_id.clone(),
+                status: OperationStatus::Skipped,
+                reason: Some(reason),
+                exit_code: None,
+                reboot_required: false,
+                previous_value: None,
+                verified_state: None,
+            });
+            storage.save_log(&log)?;
+            continue;
         }
 
         let before_products = backend.installed_products().ok();

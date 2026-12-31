@@ -836,6 +836,56 @@ impl InstallerBackend for MockInstallerBackend {
 }
 
 #[test]
+fn installer_queue_requires_a_valid_unchanged_signature() {
+    struct SignatureBackend {
+        publisher: RefCell<Option<String>>,
+        executions: std::cell::Cell<usize>,
+    }
+    impl InstallerBackend for SignatureBackend {
+        fn inspect_file(&self, _: &str) -> Result<(String, Option<String>), String> {
+            Ok(("ab".repeat(32), self.publisher.borrow().clone()))
+        }
+        fn execute(&self, _: &str, _: &[String]) -> Result<i32, String> {
+            self.executions.set(self.executions.get() + 1);
+            Ok(0)
+        }
+    }
+    let backend = SignatureBackend {
+        publisher: RefCell::new(None),
+        executions: std::cell::Cell::new(0),
+    };
+    let system = sample_win11_pro();
+    let requests = [InstallerRequest {
+        path: "setup.exe".into(),
+        args: vec![],
+        requires_reboot_before: false,
+    }];
+    let resolve = |_: &std::path::Path, _: &[String]| Ok(vec![]);
+    let (unsigned, skipped) = build_installer_plan(&backend, &system, &requests, resolve).unwrap();
+    assert!(unsigned.items.is_empty());
+    assert!(skipped[0].1.contains("signature"));
+
+    *backend.publisher.borrow_mut() = Some("Trusted publisher".into());
+    let (plan, _) = build_installer_plan(&backend, &system, &requests, resolve).unwrap();
+    let storage = MemoryStorage::new(None);
+    for publisher in [None, Some("Different publisher".into())] {
+        *backend.publisher.borrow_mut() = publisher;
+        let (log, _) = apply_installer_plan(
+            &backend, &storage, &system, &plan, true, interpret_exit_code,
+        ).unwrap();
+        assert_eq!(log.operations[0].status, OperationStatus::Skipped);
+    }
+    *backend.publisher.borrow_mut() = Some("Trusted publisher".into());
+    let mut incomplete = plan.clone();
+    incomplete.items[0].publisher = None;
+    let (log, _) = apply_installer_plan(
+        &backend, &storage, &system, &incomplete, true, interpret_exit_code,
+    ).unwrap();
+    assert_eq!(log.operations[0].status, OperationStatus::Skipped);
+    assert_eq!(backend.executions.get(), 0);
+}
+
+#[test]
 fn installer_queue_silent_mode_hash_mismatch_failure_and_deferred_reboot() {
     let sys = sample_win11_pro();
     let hashes = Rc::new(RefCell::new(HashMap::from([
