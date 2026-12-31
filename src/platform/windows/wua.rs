@@ -305,7 +305,7 @@ impl WindowsUpdateBackend {
             "$ErrorActionPreference='Stop'; $wantedId='{}'; $wantedRevision={}; $targets=@('{}' | ConvertFrom-Json); $expectedEula='{}'; \
              function Has-Firmware($u) {{ foreach ($e in $u.WindowsDriverUpdateEntries) {{ if ([string]$e.DriverClass -eq 'Firmware' -or [string]$e.DriverHardwareID -like 'UEFI\\RES_*') {{ return $true }} }}; foreach ($c in $u.BundledUpdates) {{ if (Has-Firmware $c) {{ return $true }} }}; return $false }}; \
              function Get-Manifest($u) {{ if ($u.BundledUpdates.Count -gt 0) {{ foreach ($c in $u.BundledUpdates) {{ Get-Manifest $c }}; return }}; if (-not $u.IsDownloaded) {{ throw 'A leaf update is missing from the WUA cache.' }}; $copies=@(); foreach ($n in 1..2) {{ $dir=Join-Path ([IO.Path]::GetTempPath()) ('wi-wua-' + [guid]::NewGuid()); $null=New-Item -ItemType Directory -Path $dir; try {{ $null=$u.CopyFromCache($dir,$false); $files=@(Get-ChildItem -LiteralPath $dir -Recurse -Force -File | Sort-Object FullName); if ($files.Count -eq 0) {{ throw 'CopyFromCache returned no files.' }}; $manifest=@(foreach ($f in $files) {{ $sig=Get-AuthenticodeSignature -LiteralPath $f.FullName; if ([string]$sig.Status -ne 'Valid') {{ throw ('Invalid package signature: ' + $f.Name) }}; [ordered]@{{ id=[string]$u.Identity.UpdateID; revision=[int]$u.Identity.RevisionNumber; path=$f.FullName.Substring($dir.Length+1); bytes=[long]$f.Length; sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash }} }}); $copies += ,$manifest }} finally {{ Remove-Item -LiteralPath $dir -Recurse -Force }} }}; $left=ConvertTo-Json -InputObject @($copies[0]) -Depth 8 -Compress; $right=ConvertTo-Json -InputObject @($copies[1]) -Depth 8 -Compress; if ($left -cne $right) {{ throw 'Repeated WUA cache exports differ.' }}; $copies[0] }}; \
-             $session=New-Object -ComObject Microsoft.Update.Session; $searcher=$session.CreateUpdateSearcher(); $searcher.ServerSelection=2; $searcher.Online=$true; $found=$searcher.Search(\"IsInstalled=0 and Type='Driver'\"); $matches=@(foreach ($u in $found.Updates) {{ if ([string]$u.Identity.UpdateID -ieq $wantedId -and [int]$u.Identity.RevisionNumber -eq $wantedRevision) {{ $u }} }}); if ($matches.Count -ne 1) {{ throw 'The confirmed update revision is no longer uniquely applicable.' }}; $update=$matches[0]; if (Has-Firmware $update) {{ throw 'Firmware updates are blocked.' }}; if (-not $update.EulaAccepted) {{ if ([string]::IsNullOrWhiteSpace($expectedEula) -or [string]$update.EulaText -cne $expectedEula) {{ throw 'The confirmed update licence changed or is unavailable.' }}; $update.AcceptEula() }}; if (-not $update.IsDownloaded) {{ $downloadSet=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$downloadSet.Add($update); $downloader=$session.CreateUpdateDownloader(); $downloader.Updates=$downloadSet; $downloadResult=$downloader.Download(); if ([int]$downloadResult.ResultCode -ne 2) {{ throw ('WUA download failed with result ' + [int]$downloadResult.ResultCode) }} }}; $hashes=@(Get-Manifest $update | ForEach-Object {{ $_.sha256 }}); $set=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$set.Add($update); $installer=$session.CreateUpdateInstaller(); $installer.Updates=$set; $result=$installer.Install(); $item=$result.GetUpdateResult(0); $hresult=[BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$item.HResult),0); $after=@(foreach ($id in $targets) {{ $d=Get-CimInstance Win32_PnPSignedDriver | Where-Object {{ [string]$_.DeviceID -ieq [string]$id }} | Select-Object -First 1; if ($d) {{ [ordered]@{{ instance_id=[string]$d.DeviceID; provider=[string]$d.DriverProviderName; version=[string]$d.DriverVersion; date=if ($d.DriverDate) {{ ([datetime]$d.DriverDate).ToString('yyyy-MM-dd') }} else {{ '' }}; inf_name=[string]$d.InfName; manufacturer=[string]$d.Manufacturer }} }} }}); [ordered]@{{ result_code=[int]$result.ResultCode; hresult=$hresult; reboot_required=[bool]$result.RebootRequired; file_sha256=$hashes; after=$after }} | ConvertTo-Json -Depth 12 -Compress",
+             $session=New-Object -ComObject Microsoft.Update.Session; $searcher=$session.CreateUpdateSearcher(); $searcher.ServerSelection=2; $searcher.Online=$true; $found=$searcher.Search(\"IsInstalled=0 and Type='Driver'\"); $matches=@(foreach ($u in $found.Updates) {{ if ([string]$u.Identity.UpdateID -ieq $wantedId -and [int]$u.Identity.RevisionNumber -eq $wantedRevision) {{ $u }} }}); if ($matches.Count -ne 1) {{ throw 'The confirmed update revision is no longer uniquely applicable.' }}; $update=$matches[0]; if (Has-Firmware $update) {{ throw 'Firmware updates are blocked.' }}; if (-not $update.EulaAccepted) {{ if ([string]::IsNullOrWhiteSpace($expectedEula) -or [string]$update.EulaText -cne $expectedEula) {{ throw 'The confirmed update licence changed or is unavailable.' }}; $update.AcceptEula() }}; if (-not $update.IsDownloaded) {{ $downloadSet=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$downloadSet.Add($update); $downloader=$session.CreateUpdateDownloader(); $downloader.Updates=$downloadSet; $downloadResult=$downloader.Download(); if ([int]$downloadResult.ResultCode -ne 2) {{ throw ('WUA download failed with result ' + [int]$downloadResult.ResultCode) }} }}; $hashes=@(Get-Manifest $update | ForEach-Object {{ $_.sha256 }}); $set=New-Object -ComObject Microsoft.Update.UpdateColl; $null=$set.Add($update); $installer=$session.CreateUpdateInstaller(); $installer.Updates=$set; $result=$installer.Install(); $item=$result.GetUpdateResult(0); $hresult=[int]$item.HResult; $after=@(foreach ($id in $targets) {{ $d=Get-CimInstance Win32_PnPSignedDriver | Where-Object {{ [string]$_.DeviceID -ieq [string]$id }} | Select-Object -First 1; $p=@(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object {{ $_.Present -and [string]$_.PNPDeviceID -ieq [string]$id }}); if ($d) {{ [ordered]@{{ instance_id=[string]$d.DeviceID; status=if ($p.Count -eq 1) {{ $p[0].Status }} else {{ $null }}; problem_code=if ($p.Count -eq 1) {{ $p[0].ConfigManagerErrorCode }} else {{ $null }}; provider=[string]$d.DriverProviderName; version=[string]$d.DriverVersion; date=if ($d.DriverDate) {{ ([datetime]$d.DriverDate).ToString('yyyy-MM-dd') }} else {{ '' }}; inf_name=[string]$d.InfName; manufacturer=[string]$d.Manufacturer }} }} }}); [ordered]@{{ result_code=[int]$result.ResultCode; hresult=$hresult; reboot_required=([bool]$result.RebootRequired -or [bool]$item.RebootRequired); file_sha256=$hashes; after=$after }} | ConvertTo-Json -Depth 12 -Compress",
             candidate.identity.update_id, candidate.identity.revision, target_json, expected_eula
         );
         let raw = runner.run(&script)?;
@@ -351,6 +351,8 @@ struct RawWuaInstall {
 #[derive(Deserialize)]
 struct RawInstalledDriver {
     instance_id: String,
+    status: Option<String>,
+    problem_code: Option<u32>,
     provider: String,
     version: String,
     date: String,
@@ -385,8 +387,8 @@ pub fn parse_wua_install_json(
         else {
             return Err("WUA returned an unrequested target device".into());
         };
-        target.status = Some("OK".into());
-        target.problem_code = Some(0);
+        target.status = installed.status;
+        target.problem_code = installed.problem_code;
         target.installed_driver = Some(InstalledDriver {
             provider: installed.provider,
             version: installed.version,
@@ -396,14 +398,20 @@ pub fn parse_wua_install_json(
         });
         after.push(target);
     }
-    let all_targets_verified = targets.iter().all(|target| {
-        after.iter().any(|installed| {
-            installed
-                .instance_id
-                .eq_ignore_ascii_case(&target.instance_id)
-        })
+    let all_targets_verified = !targets.is_empty() && targets.iter().all(|target| {
+        let mut matches = after.iter().filter(|device| {
+            device.instance_id.eq_ignore_ascii_case(&target.instance_id)
+        });
+        matches.next().is_some_and(|device| {
+            device.status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("OK"))
+                && device.problem_code == Some(0)
+                && device.installed_driver.as_ref().is_some_and(|driver| {
+                    !driver.version.trim().is_empty() && target.installed_driver.as_ref()
+                        .is_none_or(|previous| previous.version != driver.version)
+                })
+        }) && matches.next().is_none()
     });
-    let succeeded = result.result_code == 2 && all_targets_verified;
+    let succeeded = result.result_code == 2 && result.hresult == Some(0) && all_targets_verified;
     Ok(DriverInstallOutcome {
         succeeded,
         file_sha256: result
@@ -416,6 +424,8 @@ pub fn parse_wua_install_json(
         reason: (!succeeded).then(|| {
             if result.result_code != 2 {
                 format!("WUA install returned result code {}", result.result_code)
+            } else if result.hresult != Some(0) {
+                format!("WUA item HRESULT was {:?}", result.hresult)
             } else {
                 "the post-install PnP state could not be verified for every target".into()
             }
@@ -572,10 +582,21 @@ mod tests {
     fn parses_wua_install_hashes_hresult_reboot_and_post_install_state() {
         let target = target();
         let raw = format!(
-            r#"{{"result_code":2,"hresult":0,"reboot_required":true,"file_sha256":["{}"],"after":[{{"instance_id":"PCI\\GPU\\A","provider":"Vendor","version":"2.4","date":"2026-03-01","inf_name":"oem42.inf","manufacturer":"Vendor"}}]}}"#,
+            r#"{{"result_code":2,"hresult":0,"reboot_required":true,"file_sha256":["{}"],"after":[{{"instance_id":"PCI\\GPU\\A","provider":"Vendor","version":"2.4","date":"2026-03-01","inf_name":"oem42.inf","manufacturer":"Vendor","status":"OK","problem_code":0}}]}}"#,
             "a".repeat(64)
         );
         let outcome = parse_wua_install_json(&raw, &[target.clone()]).unwrap();
+        for invalid in [
+            raw.replace(r#""hresult":0"#, r#""hresult":-2147467259"#),
+            raw.replace(r#""problem_code":0"#, r#""problem_code":28"#),
+            raw.replace(r#""status":"OK"#, r#""status":"Error"#),
+            raw.replace(r#""version":"2.4"#, r#""version":""#),
+        ] {
+            assert!(!parse_wua_install_json(&invalid, &[target.clone()]).unwrap().succeeded);
+        }
+        let mut unchanged = target.clone();
+        unchanged.installed_driver = outcome.after[0].installed_driver.clone();
+        assert!(!parse_wua_install_json(&raw, &[unchanged]).unwrap().succeeded);
         assert!(outcome.succeeded);
         assert!(outcome.reboot_required);
         assert_eq!(outcome.file_sha256, ["A".repeat(64)]);
@@ -610,7 +631,7 @@ mod tests {
             reboot_behavior: None,
         };
         let raw = format!(
-            r#"{{"result_code":2,"hresult":0,"reboot_required":false,"file_sha256":["{}"],"after":[{{"instance_id":"PCI\\GPU\\A","provider":"Vendor","version":"2.4","date":"2026-03-01","inf_name":"oem42.inf","manufacturer":"Vendor"}}]}}"#,
+            r#"{{"result_code":2,"hresult":0,"reboot_required":false,"file_sha256":["{}"],"after":[{{"instance_id":"PCI\\GPU\\A","provider":"Vendor","version":"2.4","date":"2026-03-01","inf_name":"oem42.inf","manufacturer":"Vendor","status":"OK","problem_code":0}}]}}"#,
             "a".repeat(64)
         );
         let runner = FixtureRunner {
