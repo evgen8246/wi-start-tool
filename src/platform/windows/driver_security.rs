@@ -33,7 +33,9 @@ pub struct VerifiedPackage {
 
 #[derive(Deserialize)]
 struct RawRestorePoint {
+    #[serde(alias = "SequenceNumber")]
     sequence: u32,
+    #[serde(alias = "Description")]
     description: String,
 }
 
@@ -233,7 +235,7 @@ mod tests {
     fn powershell_runner_is_fixtureable_and_escapes_restore_description() {
         let runner = FixtureRunner(
             RefCell::new(String::new()),
-            Ok(r#"[{"sequence":51,"description":"plan's restore point"}]"#.into()),
+            Ok(r#"[{"SequenceNumber":51,"Description":"plan's restore point"}]"#.into()),
         );
         let result = WindowsDriverSecurity
             .create_restore_point_with(&runner, "plan's restore point")

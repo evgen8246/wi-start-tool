@@ -28,3 +28,23 @@ fn signed_file_and_tampering() {
     assert!(verify("Microsoft Windows").is_err());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn restore_point_wire_format_from_windows_powershell() {
+    use wi_start_tool::platform::windows::driver_security::parse_new_restore_point;
+    let output = std::process::Command::new("powershell.exe")
+        .env_remove("PSModulePath")
+        .args([
+            "-NoProfile", "-NonInteractive", "-Command",
+            "$point=[pscustomobject]@{SequenceNumber=42;Description='CI restore fixture'}; $after=@($point | Select-Object SequenceNumber,Description); ConvertTo-Json -InputObject @($after) -Compress",
+        ])
+        .output().unwrap();
+    assert!(output.status.success());
+    let evidence = parse_new_restore_point(
+        &[],
+        std::str::from_utf8(&output.stdout).unwrap(),
+        "CI restore fixture",
+    )
+    .unwrap();
+    assert_eq!(evidence.sequence, 42);
+}
