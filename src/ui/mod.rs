@@ -1145,6 +1145,8 @@ impl AppState {
             let (accent, letter) = category_accent(p, &action.category);
 
             card_frame(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(112.0);
                 ui.horizontal(|ui| {
                     // Pastel letter tile
                     egui::Frame::new()
@@ -2472,7 +2474,7 @@ impl eframe::App for AppState {
                 self.render_filter_chips(ui, p);
                 ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     let side_w = 276.0;
                     let main_w = (ui.available_width() - side_w - 14.0).max(360.0);
                     ui.allocate_ui_with_layout(

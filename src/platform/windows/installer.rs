@@ -239,6 +239,9 @@ impl InstallerBackend for WindowsInstallerBackend {
             InstallerKind::Exe => Command::new(p),
         };
         cmd.args(args);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         let status = cmd
             .status()
             .map_err(|e| format!("failed to launch installer '{path}': {e}"))?;
