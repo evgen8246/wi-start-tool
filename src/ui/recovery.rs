@@ -16,7 +16,30 @@ pub(super) fn review(
         .trim()
         .parse::<u64>()
         .map_err(|_| "Не удалось определить время запуска Windows")?;
-    Ok(compare(&logs, report, boot))
+    let mut lines = Vec::new();
+    for log in logs {
+        let path = storage
+            .driver_log_path(&log.plan_id)
+            .with_extension("reboot-review");
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(saved) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                lines.extend(saved);
+                continue;
+            }
+        }
+        let review = compare(std::slice::from_ref(&log), report, boot);
+        if log.finished_at_unix.is_some_and(|end| boot > end)
+            && !review.is_empty()
+            && !review
+                .iter()
+                .any(|line| line.ends_with("состояние не подтверждено"))
+        {
+            let data = serde_json::to_vec_pretty(&review).map_err(|error| error.to_string())?;
+            crate::storage::write_atomic(&path, &data)?;
+        }
+        lines.extend(review);
+    }
+    Ok(lines)
 }
 
 fn compare(logs: &[DriverLog], report: &HardwareReport, boot: u64) -> Vec<String> {

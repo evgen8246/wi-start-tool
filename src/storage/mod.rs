@@ -151,7 +151,7 @@ impl FileStorage {
 
     pub fn driver_log_path(&self, plan_id: &str) -> PathBuf {
         self.root
-            .join("driver-logs")
+            .join("logs").join("drivers")
             .join(format!("{plan_id}.json"))
     }
 
@@ -199,23 +199,28 @@ impl FileStorage {
     }
 
     fn driver_history(&self) -> Result<Vec<DriverLog>, String> {
-        let dir = self.root.join("driver-logs");
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut interrupted = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(log) = self.load_driver_log_file(&path) {
-                if self.driver_log_path(&log.plan_id) == path {
-                    interrupted.push(log);
+        let mut logs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for dir in [self.root.join("logs").join("drivers"), self.root.join("driver-logs")] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            for entry in entries {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(log) = self.load_driver_log_file(&path) {
+                    if path.file_stem().and_then(|value| value.to_str()) == Some(log.plan_id.as_str())
+                        && seen.insert(log.plan_id.clone()) {
+                        logs.push(log);
+                    }
                 }
             }
         }
-        Ok(interrupted)
+        Ok(logs)
     }
 
     pub fn latest_applied_log(&self) -> Result<Option<RunLog>, String> {
@@ -299,6 +304,14 @@ impl RunStorage for FileStorage {
 impl DriverQueueStorage for FileStorage {
     fn acquire_driver_lock(&self) -> Result<Box<dyn std::any::Any>, String> {
         <Self as RunStorage>::acquire_lock(self)
+    }
+
+    fn ensure_new_driver_run(&self, plan_id: &str) -> Result<(), String> {
+        if self.driver_log_path(plan_id).try_exists().map_err(|e| e.to_string())?
+            || self.root.join("driver-logs").join(format!("{plan_id}.json")).try_exists().map_err(|e| e.to_string())? {
+            return Err("this driver plan already has a journal; create a new plan".into());
+        }
+        Ok(())
     }
 
     fn save_driver_plan(&self, plan: &DriverPlan) -> Result<(), String> {

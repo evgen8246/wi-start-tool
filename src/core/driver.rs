@@ -177,7 +177,7 @@ pub enum DriverQueueProgress {
 }
 
 pub trait DriverQueueBackend {
-    fn current_context(&self) -> Result<DriverExecutionContext, String>;
+    fn current_context(&self, needs_wua: bool) -> Result<DriverExecutionContext, String>;
     fn verify_source(&self, item: &DriverPlanItem) -> Result<(), String>;
     fn create_restore_point(&self, description: &str) -> Result<RestorePointEvidence, String>;
     fn install(&self, item: &DriverPlanItem) -> Result<DriverInstallOutcome, String>;
@@ -185,6 +185,7 @@ pub trait DriverQueueBackend {
 
 pub trait DriverQueueStorage {
     fn acquire_driver_lock(&self) -> Result<Box<dyn std::any::Any>, String>;
+    fn ensure_new_driver_run(&self, _plan_id: &str) -> Result<(), String> { Ok(()) }
     fn save_driver_plan(&self, plan: &DriverPlan) -> Result<(), String>;
     fn save_driver_log(&self, log: &DriverLog) -> Result<(), String>;
 }
@@ -210,7 +211,9 @@ pub fn apply_driver_plan_with_progress(
     }
     progress(DriverQueueProgress::ValidatingPlan);
     let _lock = storage.acquire_driver_lock()?;
-    let context = backend.current_context()?;
+    storage.ensure_new_driver_run(&plan.plan_id)?;
+    let needs_wua = plan.items.iter().any(|item| item.source == DriverSource::WindowsUpdate);
+    let context = backend.current_context(needs_wua)?;
     validate_driver_plan(plan, &context.system, &context.inventory, &context.search)?;
     if !context.system.is_elevated {
         return Err("driver installation requires an elevated administrator session".to_string());
@@ -1233,7 +1236,7 @@ mod tests {
     }
 
     impl DriverQueueBackend for MockQueueBackend {
-        fn current_context(&self) -> Result<DriverExecutionContext, String> {
+        fn current_context(&self, _needs_wua: bool) -> Result<DriverExecutionContext, String> {
             Ok(self.context.borrow().clone())
         }
 

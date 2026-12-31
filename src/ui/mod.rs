@@ -727,8 +727,9 @@ impl AppState {
                 self.log_text = serde_json::to_string_pretty(&log).unwrap_or_default();
                 self.driver_queue_receiver = None;
                 self.driver_queue_in_progress = false;
+                self.driver_plan = None;
                 self.driver_plan_confirmed = false;
-                self.reboot_recommended = reboot_required;
+                self.reboot_recommended |= reboot_required;
                 self.reboot_confirmed = false;
                 let log_path = self
                     .storage
@@ -744,11 +745,15 @@ impl AppState {
             Some(Ok(DriverQueueMessage::Completed(Err(error)))) => {
                 self.driver_queue_receiver = None;
                 self.driver_queue_in_progress = false;
+                self.driver_plan = None;
+                self.driver_plan_confirmed = false;
                 self.status = format!("Очередь драйверов остановлена: {error}");
             }
             Some(Err(TryRecvError::Disconnected)) => {
                 self.driver_queue_receiver = None;
                 self.driver_queue_in_progress = false;
+                self.driver_plan = None;
+                self.driver_plan_confirmed = false;
                 self.status = "Очередь драйверов завершилась без результата.".into();
             }
             Some(Ok(DriverQueueMessage::Progress(progress))) => {
@@ -1446,6 +1451,9 @@ impl AppState {
             self.run_queue_plan();
         }
 
+    }
+
+    fn render_reboot_prompt(&mut self, ui: &mut egui::Ui, p: Palette) {
         if self.reboot_recommended {
             ui.add_space(8.0);
             pastel_card(p.warn_bg).show(ui, |ui| {
@@ -1460,10 +1468,11 @@ impl AppState {
                     "Перезагрузить сейчас",
                     p.cta_secondary_bg,
                     p.cta_secondary_fg,
-                    self.reboot_confirmed,
+                    self.reboot_confirmed && !self.driver_queue_in_progress,
                 )
                 .clicked()
                 {
+                    self.reboot_confirmed = false;
                     if let Err(err) = request_system_reboot() {
                         self.status = format!("Ошибка перезагрузки: {err}");
                     }
@@ -2482,6 +2491,7 @@ impl eframe::App for AppState {
                                             self.render_action_list(ui, p)
                                         }
                                     }
+                                    self.render_reboot_prompt(ui, p);
                                 });
                         },
                     );

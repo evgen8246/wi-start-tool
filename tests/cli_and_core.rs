@@ -515,7 +515,16 @@ fn driver_plan_and_log_storage_are_versioned_and_separate_from_legacy_logs() {
     };
 
     storage.save_driver_plan(&plan).unwrap();
+    storage.ensure_new_driver_run(&log.plan_id).unwrap();
     storage.save_driver_log(&log).unwrap();
+    assert!(storage.ensure_new_driver_run(&log.plan_id).is_err());
+    let legacy_dir = root.join("driver-logs");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy = legacy_dir.join(format!("{}.json", log.plan_id));
+    std::fs::rename(storage.driver_log_path(&log.plan_id), &legacy).unwrap();
+    assert!(storage.ensure_new_driver_run(&log.plan_id).is_err());
+    assert_eq!(storage.find_interrupted_driver_logs().unwrap(), vec![log.clone()]);
+    std::fs::rename(legacy, storage.driver_log_path(&log.plan_id)).unwrap();
     assert_eq!(
         storage
             .load_driver_plan_file(&storage.driver_plan_path(&plan.plan_id))

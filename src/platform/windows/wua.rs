@@ -129,17 +129,16 @@ pub struct WindowsUpdateBackend;
 pub struct WindowsDriverQueueBackend;
 
 impl DriverQueueBackend for WindowsDriverQueueBackend {
-    fn current_context(&self) -> Result<DriverExecutionContext, String> {
+    fn current_context(&self, needs_wua: bool) -> Result<DriverExecutionContext, String> {
         use crate::core::SystemProbe;
         let system = super::WindowsProbe.detect_system()?;
         let inventory = super::hardware::probe_hardware()?.devices;
-        let search = WindowsUpdateBackend
-            .search_driver_updates()
-            .unwrap_or(WuaSearchResult {
-                result_code: 2,
-                warnings: Vec::new(),
-                updates: Vec::new(),
-            });
+        let search = if needs_wua {
+            WindowsUpdateBackend.search_driver_updates()
+                .map_err(|error| format!("Windows Update recheck failed: {error}"))?
+        } else {
+            WuaSearchResult { result_code: 2, warnings: Vec::new(), updates: Vec::new() }
+        };
         Ok(DriverExecutionContext {
             system,
             inventory,
