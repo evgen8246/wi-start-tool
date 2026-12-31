@@ -1144,72 +1144,91 @@ impl AppState {
             let est_bytes = scan_item.and_then(|s| s.estimated_bytes);
             let (accent, letter) = category_accent(p, &action.category);
 
-            card_frame(p).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(112.0);
-                ui.horizontal(|ui| {
-                    // Pastel letter tile
-                    egui::Frame::new()
-                        .fill(accent)
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(11, 7))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(letter)
-                                    .color(Color32::from_rgb(31, 22, 56))
-                                    .strong()
-                                    .size(16.0),
-                            );
-                        });
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 144.0), egui::Sense::hover());
+            response.on_hover_text(format!(
+                "{}\n{}\n{}{}",
+                action.title,
+                action.id,
+                action.impact,
+                skip_reason.map(|r| format!("\n{r}")).unwrap_or_default()
+            ));
+            ui.painter().rect_filled(rect, 16.0, p.card);
+            ui.painter().rect_stroke(
+                rect,
+                16.0,
+                Stroke::new(1.0, p.border),
+                egui::StrokeKind::Inside,
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(14.0)), |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.set_min_height(116.0);
+                    ui.horizontal(|ui| {
+                        // Pastel letter tile
+                        egui::Frame::new()
+                            .fill(accent)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(11, 7))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(letter)
+                                        .color(Color32::from_rgb(31, 22, 56))
+                                        .strong()
+                                        .size(16.0),
+                                );
+                            });
 
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let mut checked = self.selected.contains(&action.id);
-                            if ui
-                                .add_enabled(
-                                    applicable,
-                                    egui::Checkbox::new(
-                                        &mut checked,
-                                        RichText::new(&action.title).strong().color(p.text),
-                                    ),
-                                )
-                                .changed()
-                            {
-                                if checked {
-                                    self.selected.insert(action.id.clone());
-                                } else {
-                                    self.selected.remove(&action.id);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let mut checked = self.selected.contains(&action.id);
+                                if ui
+                                    .add_enabled(
+                                        applicable,
+                                        egui::Checkbox::new(
+                                            &mut checked,
+                                            RichText::new(&action.title).strong().color(p.text),
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    if checked {
+                                        self.selected.insert(action.id.clone());
+                                    } else {
+                                        self.selected.remove(&action.id);
+                                    }
                                 }
-                            }
-                            if let Some(b) = est_bytes {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("~{}", fmt_mb(b)))
-                                            .strong()
-                                            .color(p.text),
-                                    );
-                                });
+                                if let Some(b) = est_bytes {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("~{}", fmt_mb(b)))
+                                                .strong()
+                                                .color(p.text),
+                                        );
+                                    });
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                let (badge_bg, badge_fg) = if applicable {
+                                    (p.ok_bg, p.ok_fg)
+                                } else {
+                                    (p.warn_bg, p.warn_fg)
+                                };
+                                egui::Frame::new()
+                                    .fill(badge_bg)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(state_text).size(11.0).color(badge_fg));
+                                    });
+                                ui.label(RichText::new(&action.id).size(11.0).color(p.text_muted));
+                            });
+                            ui.label(RichText::new(&action.impact).size(11.5).color(p.text_muted));
+                            if let Some(reason) = skip_reason {
+                                ui.label(RichText::new(reason).size(11.0).color(p.warn_fg));
                             }
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            let (badge_bg, badge_fg) = if applicable {
-                                (p.ok_bg, p.ok_fg)
-                            } else {
-                                (p.warn_bg, p.warn_fg)
-                            };
-                            egui::Frame::new()
-                                .fill(badge_bg)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(state_text).size(11.0).color(badge_fg));
-                                });
-                            ui.label(RichText::new(&action.id).size(11.0).color(p.text_muted));
-                        });
-                        ui.label(RichText::new(&action.impact).size(11.5).color(p.text_muted));
-                        if let Some(reason) = skip_reason {
-                            ui.label(RichText::new(reason).size(11.0).color(p.warn_fg));
-                        }
                     });
                 });
             });
