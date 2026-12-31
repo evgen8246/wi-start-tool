@@ -16,18 +16,16 @@ function Assert-Rejected([scriptblock]$action, [string]$message) {
 }
 Assert-Rejected { Get-IntelResponse 'https://downloadmirror.intel.com.example.org/a.exe' 'downloadmirror.intel.com' } 'Unexpected origin'
 Assert-Rejected { Get-IntelResponse 'http://downloadmirror.intel.com/a.exe' 'downloadmirror.intel.com' } 'Unexpected origin'
-class RedirectFixture {
-    [int] $Requests
-    [object] GetAsync([uri]$uri, [object]$options) {
-        $this.Requests++
-        $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::Found)
-        $response.Headers.Location = [uri]'https://example.invalid/driver.exe'
-        $task = [System.Threading.Tasks.TaskCompletionSource[System.Net.Http.HttpResponseMessage]]::new()
-        $task.SetResult($response)
-        return $task.Task
-    }
+$client = [pscustomobject]@{ Requests = 0 }
+$client | Add-Member -MemberType ScriptMethod -Name GetAsync -Value {
+    param($uri, $options)
+    $this.Requests++
+    $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::Found)
+    $response.Headers.Location = [uri]'https://example.invalid/driver.exe'
+    $task = [System.Threading.Tasks.TaskCompletionSource[System.Net.Http.HttpResponseMessage]]::new()
+    $task.SetResult($response)
+    return ,$task.Task
 }
-$client = [RedirectFixture]::new()
 Assert-Rejected { Get-IntelResponse 'https://downloadmirror.intel.com/a.exe' 'downloadmirror.intel.com' } 'Unexpected origin'
 if ($client.Requests -ne 1) { throw 'Off-origin redirect was followed' }
 
