@@ -68,10 +68,19 @@ jobs:
           $hardwareJson = & $exe hardware --json
           if ($LASTEXITCODE -ne 0) { throw 'Hardware inventory failed' }
           $hardware = $hardwareJson | ConvertFrom-Json
-          if (-not $hardware.schema_version -or $null -eq $hardware.devices) {
+          if (-not $hardware.schema_version -or $hardware.devices.Count -lt 1 -or $hardware.inventory_errors.Count -gt 0) {
             throw 'Missing PnP device inventory'
           }
 
+      - name: Online WUA diagnostic
+        id: online
+        timeout-minutes: 5
+        continue-on-error: true
+        run: cargo test --locked --release --test cloud_windows online_search -- --ignored --nocapture
+      - name: Record WUA outcome
+        if: always()
+        run: |
+          "Online WUA (Server 2025): ${{ steps.online.outcome }}" >> $env:GITHUB_STEP_SUMMARY
       - name: Upload portable EXE
         uses: actions/upload-artifact@v4
         with:
