@@ -76,6 +76,7 @@ struct RawProblem {
     #[serde(default)]
     instance_id: String,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     hardware_ids: Vec<String>,
 }
 
@@ -122,8 +123,10 @@ struct RawDevice {
     #[serde(default)]
     manufacturer: String,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     hardware_ids: Vec<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
     compatible_ids: Vec<String>,
     #[serde(default)]
     status: Option<String>,
