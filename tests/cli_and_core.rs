@@ -1099,6 +1099,11 @@ fn hardware_json_parsing_formatting_and_cli_parse() {
     )
     .unwrap();
     assert_eq!(wrapped_compatible.devices[0].compatible_ids, ["PCI\\COMPATIBLE"]);
+    let empty_compatible = parse_hardware_json(
+        r#"{"devices":{"instance_id":"PCI\\ONE","name":"One device","compatible_ids":{}}}"#,
+    )
+    .unwrap();
+    assert!(empty_compatible.devices[0].compatible_ids.is_empty());
     let malformed = r#"{"devices":{"instance_id":"PCI\\ONE","name":"One device","hardware_ids":{"value":"PCI\\ONE"}}}"#;
     let error = parse_hardware_json(malformed).unwrap_err().to_string();
     assert!(error.contains("hardware_ids"), "unexpected error: {error}");

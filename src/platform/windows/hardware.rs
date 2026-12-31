@@ -193,6 +193,9 @@ fn parse_compatible_ids(value: serde_json::Value) -> Result<Vec<String>, String>
             .collect::<Result<Vec<_>, _>>()
             .map(|nested| nested.into_iter().flatten().collect()),
         serde_json::Value::Object(mut values) => {
+            if values.is_empty() {
+                return Ok(Vec::new());
+            }
             let wrapped = values
                 .remove("value")
                 .or_else(|| values.remove("Value"));
