@@ -240,7 +240,14 @@ pub fn build_plan(
         return Err("no actions selected for plan".to_string());
     }
 
-    let scan = run_scan(backend, catalog)?;
+    // Planning needs fresh state only for the selected actions. In particular,
+    // unrelated cleanup actions can invoke a lengthy DISM analysis.
+    let selected: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+    let mut selected_catalog = catalog.clone();
+    selected_catalog
+        .actions
+        .retain(|action| selected.contains(action.id.as_str()));
+    let scan = run_scan(backend, &selected_catalog)?;
     let actions = action_map(catalog);
     let scan_map: HashMap<&str, &ActionScan> = scan
         .actions

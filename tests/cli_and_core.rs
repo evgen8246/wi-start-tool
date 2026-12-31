@@ -36,6 +36,7 @@ struct MockBackend {
     system: Rc<RefCell<SystemInfo>>,
     values: Rc<RefCell<HashMap<String, RegSnapshot>>>,
     conflicts: Rc<RefCell<HashMap<String, String>>>,
+    cleanup_checks: Rc<RefCell<Vec<String>>>,
     apply_target: RegSnapshot,
 }
 
@@ -47,6 +48,7 @@ impl MockBackend {
             system: Rc::new(RefCell::new(system)),
             values: Rc::new(RefCell::new(map)),
             conflicts: Rc::new(RefCell::new(HashMap::new())),
+            cleanup_checks: Rc::new(RefCell::new(Vec::new())),
             apply_target: RegSnapshot::Dword { value: 0 },
         }
     }
@@ -77,6 +79,11 @@ impl SystemProbe for MockBackend {
 }
 
 impl StateBackend for MockBackend {
+    fn check_cleanup_applicability(&self, action: &Action) -> Result<Option<String>, String> {
+        self.cleanup_checks.borrow_mut().push(action.id.clone());
+        Ok(None)
+    }
+
     fn read_state(&self, action: &Action) -> Result<RegSnapshot, String> {
         Ok(self.get(&action.id))
     }
@@ -94,6 +101,16 @@ impl StateBackend for MockBackend {
     fn check_policy_conflict(&self, action: &Action) -> Result<Option<String>, String> {
         Ok(self.conflicts.borrow().get(&action.id).cloned())
     }
+}
+
+#[test]
+fn planning_checks_only_selected_actions() {
+    let catalog = sample_catalog();
+    let backend = MockBackend::new(sample_win11_pro(), RegSnapshot::Absent);
+    build_plan(&backend, &catalog, &["privacy-advertising-id".into()]).unwrap();
+    assert!(backend.cleanup_checks.borrow().is_empty());
+    build_plan(&backend, &catalog, &["cleanup-user-temp".into()]).unwrap();
+    assert_eq!(*backend.cleanup_checks.borrow(), ["cleanup-user-temp"]);
 }
 
 struct MemoryStorage {
