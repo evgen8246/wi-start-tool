@@ -1,0 +1,166 @@
+{
+  "finished": true,
+  "selected": 31,
+  "unavailable": [
+    "appx-clipchamp",
+    "appx-tips",
+    "appx-copilot"
+  ],
+  "operations": [
+    {
+      "action_id": "privacy-settings-content",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-solitaire",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "cleanup-user-temp",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-office-hub",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-tailored-experiences",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-phone-link",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-app-launch-tracking",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-diagnostics",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "cleanup-thumbnails",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-feedback-frequency",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "cleanup-crash-dumps-logs",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-msn-weather",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-xbox",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "cleanup-directx-shaders",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-microsoft-news",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "notifications-system-setting-engagement",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-search-store-suggestions",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "cleanup-update-remnants",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "notifications-tips-suggestions",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-outlook",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-soft-landing",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-activity-history",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-silent-installed-apps",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-advertising-id",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-get-help",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-teams",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "start-menu-recommendations",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "privacy-search-highlights",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "cleanup-delivery-optimization",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "cleanup-windows-temp",
+      "status": "applied",
+      "reboot_required": false
+    },
+    {
+      "action_id": "appx-feedback-hub",
+      "status": "applied",
+      "reboot_required": false
+    }
+  ]
+}

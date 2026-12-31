@@ -1,0 +1,44 @@
+{
+  "commit": "9ddef832f2863e02cd9cf1a7dba08b95b0003e2d",
+  "guest": {
+    "edition": "Professional",
+    "release": "26H2",
+    "build": "26300.10251",
+    "arch": "AMD64"
+  },
+  "checkpoint": "WI-before-20261231-193847-280",
+  "search": {
+    "startedUtc": "2026-12-31T19:38:33.1280194Z",
+    "finishedUtc": "2026-12-31T19:38:39.9461217Z",
+    "status": "search_complete",
+    "source": 2,
+    "criteria": "IsInstalled=0 and Type='Driver'",
+    "resultCode": 2,
+    "warnings": [],
+    "updates": []
+  },
+  "guestReboot": {
+    "trigger": "standalone guest test",
+    "before": {
+      "bootUtc": "2026-12-31T16:20:59.965486Z",
+      "hardwareId": "SWC\\VEN_MSFT&AUDIO_EFFECTPACK_VOICECLARITY",
+      "version": "1.0.4.55794",
+      "inf": "oem1.inf",
+      "status": "OK",
+      "problemCode": 0,
+      "signed": true
+    },
+    "after": {
+      "bootUtc": "2026-12-31T19:39:36.577275Z",
+      "hardwareId": "SWC\\VEN_MSFT&AUDIO_EFFECTPACK_VOICECLARITY",
+      "version": "1.0.4.55794",
+      "inf": "oem1.inf",
+      "status": "OK",
+      "problemCode": 0,
+      "signed": true
+    },
+    "sameInstance": true,
+    "sameDriver": true
+  },
+  "applicationInstallation": "open_no_applicable_driver"
+}

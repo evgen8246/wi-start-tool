@@ -1,0 +1,95 @@
+{
+    "mode":  "Search",
+    "startedUtc":  "2026-12-31T16:17:26.3430282Z",
+    "status":  "search_complete",
+    "environment":  {
+                        "powershell":  "5.1.26100.10248",
+                        "edition":  "Professional",
+                        "release":  "26H2",
+                        "build":  "26300",
+                        "ubr":  10251,
+                        "architecture":  "AMD64",
+                        "elevated":  true,
+                        "services":  [
+                                         {
+                                             "Name":  "BITS",
+                                             "State":  "Running",
+                                             "StartMode":  "Auto"
+                                         },
+                                         {
+                                             "Name":  "CryptSvc",
+                                             "State":  "Running",
+                                             "StartMode":  "Auto"
+                                         },
+                                         {
+                                             "Name":  "DoSvc",
+                                             "State":  "Running",
+                                             "StartMode":  "Auto"
+                                         },
+                                         {
+                                             "Name":  "swprv",
+                                             "State":  "Running",
+                                             "StartMode":  "Manual"
+                                         },
+                                         {
+                                             "Name":  "VSS",
+                                             "State":  "Running",
+                                             "StartMode":  "Manual"
+                                         },
+                                         {
+                                             "Name":  "Winmgmt",
+                                             "State":  "Running",
+                                             "StartMode":  "Auto"
+                                         },
+                                         {
+                                             "Name":  "wuauserv",
+                                             "State":  "Running",
+                                             "StartMode":  "Manual"
+                                         }
+                                     ],
+                        "frequencyMinutes":  null
+                    },
+    "source":  2,
+    "criteria":  "IsInstalled=0 and Type=\u0027Driver\u0027",
+    "resultCode":  2,
+    "warnings":  [
+
+                 ],
+    "updates":  [
+                    {
+                        "updateId":  "702e6ed7-4f31-4f3b-9f49-de333467baf8",
+                        "revision":  1,
+                        "title":  "Microsoft Corporation AudioProcessingObject Driver Update (1.0.4.55794)",
+                        "type":  2,
+                        "hidden":  false,
+                        "downloaded":  false,
+                        "eulaAccepted":  true,
+                        "maxBytes":  32248281,
+                        "children":  [
+
+                                     ],
+                        "rebootBehavior":  2,
+                        "downloadContentCount":  0,
+                        "browseOnly":  false,
+                        "driver":  {
+                                       "class":  "OtherHardware",
+                                       "hardwareId":  "swc\\ven_msft\u0026audio_effectpack_voiceclarity",
+                                       "model":  "Voice Clarity",
+                                       "manufacturer":  "Microsoft Corporation",
+                                       "provider":  "Microsoft Corporation",
+                                       "date":  "2026-10-16"
+                                   },
+                        "entries":  [
+                                        {
+                                            "class":  "OtherHardware",
+                                            "hardwareId":  "swc\\ven_msft\u0026audio_effectpack_voiceclarity",
+                                            "model":  "Voice Clarity",
+                                            "manufacturer":  "Microsoft Corporation",
+                                            "provider":  "Microsoft Corporation",
+                                            "date":  "2026-10-16"
+                                        }
+                                    ]
+                    }
+                ],
+    "finishedUtc":  "2026-12-31T16:20:11.1364427Z"
+}
