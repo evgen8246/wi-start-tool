@@ -8,6 +8,13 @@ use crate::core::model::{HardwareDevice, SystemInfo};
 pub const DRIVER_PLAN_SCHEMA_VERSION: u32 = 1;
 pub const DRIVER_LOG_SCHEMA_VERSION: u32 = 1;
 
+pub fn valid_driver_version(version: &str) -> bool {
+    let parts: Vec<_> = version.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u16>().is_ok()
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateIdentity {
     pub update_id: String,
@@ -131,6 +138,8 @@ pub struct DriverOperation {
     pub reason: Option<String>,
     pub before: Vec<HardwareDevice>,
     pub after: Vec<HardwareDevice>,
+    #[serde(default)]
+    pub target_driver_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +167,7 @@ pub struct DriverInstallOutcome {
     pub reboot_required: bool,
     pub reason: Option<String>,
     pub after: Vec<HardwareDevice>,
+    pub target_driver_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +254,7 @@ pub fn apply_driver_plan_with_progress(
                 reason: None,
                 before: item.targets.clone(),
                 after: Vec::new(),
+                target_driver_version: None,
             })
             .collect(),
     };
@@ -315,6 +326,7 @@ pub fn apply_driver_plan_with_progress(
                 operation.reboot_required = outcome.reboot_required;
                 operation.reason = outcome.reason;
                 operation.after = outcome.after;
+                operation.target_driver_version = outcome.target_driver_version;
             }
             Err(error) => {
                 operation.status = DriverOperationStatus::Failed;
@@ -1302,6 +1314,7 @@ mod tests {
             if outcomes.is_empty() {
                 return Ok(DriverInstallOutcome {
                     succeeded: true,
+                    target_driver_version: None,
                     file_sha256: vec!["a".repeat(64)],
                     hresult: Some(0),
                     reboot_required: false,
@@ -1389,6 +1402,7 @@ mod tests {
     fn mock_install_outcome(succeeded: bool, reboot_required: bool) -> DriverInstallOutcome {
         DriverInstallOutcome {
             succeeded,
+            target_driver_version: None,
             file_sha256: vec!["a".repeat(64)],
             hresult: Some(if succeeded { 0 } else { -1 }),
             reboot_required,

@@ -20,7 +20,7 @@ pub(super) fn review(
     for log in logs {
         let path = storage
             .driver_log_path(&log.plan_id)
-            .with_extension("reboot-review");
+            .with_extension("reboot-review-v2");
         if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(saved) = serde_json::from_slice::<Vec<String>>(&bytes) {
                 lines.extend(saved);
@@ -60,7 +60,6 @@ fn compare(logs: &[DriverLog], report: &HardwareReport, boot: u64) -> Vec<String
                 };
                 let old = version(&op.before);
                 let now = version(&report.devices);
-                let recorded = version(&op.after);
                 let mut matches = report
                     .devices
                     .iter()
@@ -70,16 +69,13 @@ fn compare(logs: &[DriverLog], report: &HardwareReport, boot: u64) -> Vec<String
                 }) && matches.next().is_none();
                 let state = if boot <= end {
                     "ожидается перезагрузка"
-                } else if !healthy || now.is_empty() || !report.inventory_errors.is_empty()
-                    || recorded.is_empty() || recorded == old || now != recorded
-                {
-                    "состояние не подтверждено"
-                } else if old.is_empty() {
-                    "обнаружен драйвер, исходная версия неизвестна"
-                } else if old == now {
-                    "версия не изменилась"
+                } else if healthy && report.inventory_errors.is_empty()
+                    && op.target_driver_version.as_deref().is_some_and(|target| {
+                        crate::core::valid_driver_version(target) && target == now
+                    }) {
+                    "целевая версия подтверждена"
                 } else {
-                    "версия изменилась"
+                    "состояние не подтверждено"
                 };
                 lines.push(format!(
                     "Сверка после установки {} · {id} · {old} → {now} · {state}",
@@ -95,7 +91,7 @@ fn compare(logs: &[DriverLog], report: &HardwareReport, boot: u64) -> Vec<String
 fn boot_and_device_identity_are_required() {
     use crate::core::*;
     use crate::platform::windows::hardware::parse_hardware_json;
-    let report=parse_hardware_json(r#"{"devices":[{"instance_id":"pci1","status":"OK","problem_code":0,"installed_driver":{"version":"2"}}]}"#).unwrap();
+    let report=parse_hardware_json(r#"{"devices":[{"instance_id":"pci1","status":"OK","problem_code":0,"installed_driver":{"version":"2.0.0.0"}}]}"#).unwrap();
     let mut before = report.devices.clone();
     before[0].installed_driver.as_mut().unwrap().version = "1".into();
     let logs = [DriverLog {
@@ -116,13 +112,17 @@ fn boot_and_device_identity_are_required() {
             reason: None,
             before,
             after: report.devices.clone(),
+            target_driver_version: Some("2.0.0.0".into()),
         }],
     }];
     assert!(compare(&logs, &report, 9)[0].contains("ожидается"));
     let lines = compare(&logs, &report, 11);
-    assert!(lines[0].contains("1 → 2 · версия изменилась"));
+    assert!(lines[0].contains("целевая версия подтверждена"));
     assert!(lines[1].contains("не подтверждено"));
     let mut different = report.clone();
     different.devices[0].installed_driver.as_mut().unwrap().version = "3".into();
     assert!(compare(&logs, &different, 11)[0].contains("состояние не подтверждено"));
+    let mut unknown = logs.clone();
+    unknown[0].operations[0].target_driver_version = None;
+    assert!(compare(&unknown, &report, 11)[0].contains("состояние не подтверждено"));
 }

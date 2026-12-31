@@ -517,6 +517,7 @@ fn driver_plan_and_log_storage_are_versioned_and_separate_from_legacy_logs() {
         finished_at_unix: None,
         restore_point_sequence: None,
         operations: vec![DriverOperation {
+            target_driver_version: None,
             update_id: plan.items[0].candidate.identity.update_id.clone(),
             revision: 1,
             source: DriverSource::WindowsUpdate,

@@ -1,3 +1,17 @@
+function Get-InfDriverVersion([string]$path) {
+    $inVersion = $false
+    $versions = @()
+    foreach ($line in [IO.File]::ReadAllLines($path)) {
+        $text = ($line -split ';', 2)[0].Trim()
+        if ($text -match '^\[(.+)\]$') { $inVersion = $Matches[1] -ieq 'Version'; continue }
+        if ($inVersion -and $text -match '^DriverVer\s*=\s*\d{1,2}/\d{1,2}/\d{4}\s*,\s*(\d+\.\d+\.\d+\.\d+)\s*$') {
+            $versions += $Matches[1]
+        }
+    }
+    if ($versions.Count -eq 1) { return $versions[0] }
+    return $null
+}
+
 function Assert-DriverCatalog([string]$directory, [System.IO.FileInfo[]]$files) {
     if (-not ('WiCatalogMember' -as [type])) {
         Add-Type -TypeDefinition @'
