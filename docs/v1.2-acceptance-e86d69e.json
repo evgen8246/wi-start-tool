@@ -1,0 +1,24 @@
+{
+  "recordedUtc": "2026-12-31T21:30:03.5205604Z",
+  "codeCommit": "e86d69e02d3f9e69d905251380c141c7b27da554",
+  "ciRun": 53039856206,
+  "artifact": 18360544165,
+  "sha256": "F6014F2B6EE1F4BBA84AECF43E391D5A266DABC293ABB8ADC1EB6B2BC4382195",
+  "authenticode": "NotSigned",
+  "guestBuild": "26300.10251",
+  "checkpoint": "WI-before-20261231-212554-370",
+  "offline": {
+    "hardwareOk": true,
+    "planAction": "privacy-feedback-frequency",
+    "planSeconds": 0.4,
+    "devices": 61
+  },
+  "catalog": {
+    "modifiedInfRejected": true,
+    "installedInfAccepted": true
+  },
+  "limitations": [
+    "No applicable WUA package installed",
+    "Interactive v1.1 journal compatibility remains open"
+  ]
+}
