@@ -167,7 +167,8 @@ fn deserialize_hardware_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::E
 where
     D: Deserializer<'de>,
 {
-    deserialize_one_or_many(deserializer)
+    let value = serde_json::Value::deserialize(deserializer)?;
+    parse_compatible_ids(value)
         .map_err(|error| serde::de::Error::custom(format!("hardware_ids: {error}")))
 }
 
@@ -457,7 +458,7 @@ catch { $inventory_errors += "Signed driver inventory: $($_.Exception.Message)" 
 $problem_devices = @($pnp | Where-Object {
   $_.Present -and ($_.ConfigManagerErrorCode -ne 0 -or $_.Status -ne 'OK')
 } | ForEach-Object {
-  $ids = if ($_.HardwareID) { @($_.HardwareID | ForEach-Object { [string]$_ }) } else { @() }
+  [string[]]$ids = if ($_.HardwareID) { @($_.HardwareID | ForEach-Object { [string]$_ }) } else { @() }
   [ordered]@{
     name         = if ($_.Name) { [string]$_.Name } else { AsStr $_.Description }
     class        = AsStr $_.PNPClass
@@ -491,7 +492,7 @@ foreach ($driver in $signed_records) {
 $devices = @($pnp | Where-Object { $_.Present } | ForEach-Object {
   $id = AsStr $_.PNPDeviceID
   $driver = $signed[$id]
-  $hardware = if ($_.HardwareID) { @($_.HardwareID | ForEach-Object { [string]$_ }) } else { @() }
+  [string[]]$hardware = if ($_.HardwareID) { @($_.HardwareID | ForEach-Object { [string]$_ }) } else { @() }
   [string[]]$compatible = if ($_.CompatibleID) { @($_.CompatibleID | ForEach-Object { [string]$_ }) } else { @() }
   $installed = if ($driver) {
     [ordered]@{
