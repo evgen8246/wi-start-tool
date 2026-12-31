@@ -1,0 +1,22 @@
+{
+  "candidate": "b5d33f7",
+  "baseMain": "264b49e",
+  "mainBehind": 0,
+  "ciRun": 53057200233,
+  "artifact": 18368161495,
+  "sha256": "49A165253EB81F197445ED85017614D3E48C4BD6F86F0A88875B50BF02E6FFE4",
+  "authenticode": "NotSigned",
+  "rustOfflineTests": 60,
+  "onlineWua": "success, 0 updates on CI",
+  "guestSmoke": { "hashMatched": true, "plan": true, "hardware": true },
+  "rebootReview": {
+    "signedInfVersionExtraction": "verified on an installed catalog-signed INF in the guest",
+    "matchingTarget": "confirmed in unit test",
+    "differentOrMissingTarget": "unconfirmed in unit test",
+    "liveDriverInstall": false,
+    "limitation": "A unique DriverVer across verified INF files is required. Opaque manual installers and ambiguous packages remain unconfirmed."
+  },
+  "previousGuiEvidenceCandidate": "cab9feb",
+  "dependenciesChanged": false,
+  "decision": "NO-GO"
+}
