@@ -457,6 +457,9 @@ pub fn build_manual_driver_plan(
     {
         return Err("manual driver package needs a path, publisher, and SHA-256".into());
     }
+    if path_indicates_firmware(&package.path) {
+        return Err("manual driver package is Firmware, BIOS, or UEFI".into());
+    }
     let matches: Vec<_> = inventory
         .iter()
         .filter(|device| device.instance_id.eq_ignore_ascii_case(target_instance_id))
@@ -472,7 +475,10 @@ pub fn build_manual_driver_plan(
             update_id: format!("manual:{}", package.sha256.to_ascii_uppercase()),
             revision: 1,
         },
-        title: format!("Manual driver package: {}", package.path),
+        title: format!(
+            "Manual driver package: {}",
+            package.path.rsplit(['/', '\\']).next().unwrap_or(&package.path)
+        ),
         devices: vec![DriverDevice {
             instance_id: target.instance_id.clone(),
             hardware_ids: target.hardware_ids.clone(),
@@ -569,6 +575,7 @@ pub fn validate_driver_plan(
                         package.sha256
                     ))
                     || item.candidate.identity.revision != 1
+                    || path_indicates_firmware(&package.path)
                     || update_contains_firmware(&item.candidate)
                 {
                     return Err("manual driver package identity or metadata changed".into());
@@ -706,8 +713,19 @@ pub fn validate_wua_search(result: &WuaSearchResult) -> Result<(), String> {
     Ok(())
 }
 
+fn title_indicates_firmware(value: &str) -> bool {
+    let value = value.to_lowercase();
+    ["firmware", "bios", "uefi", "прошив"].iter().any(|marker| value.contains(marker))
+}
+
+fn path_indicates_firmware(path: &str) -> bool {
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    title_indicates_firmware(filename)
+}
+
 pub fn update_contains_firmware(update: &DriverUpdate) -> bool {
     update.firmware_class
+        || title_indicates_firmware(&update.title)
         || update.devices.iter().any(|device| {
             device.class.eq_ignore_ascii_case("firmware")
                 || device.hardware_ids.iter().any(|id| {
@@ -1154,6 +1172,34 @@ mod tests {
         ]);
         assert!(build_driver_plan(&system, &inventory, &two, &[identity(1), identity(2)]).is_err());
         assert!(build_driver_plan(&system, &inventory, &two, &[identity(1), identity(1)]).is_err());
+    }
+
+    #[test]
+    fn firmware_labels_are_rejected_even_without_firmware_class() {
+        let update = driver_update(1, "System UEFI update", "PCI\\GPU\\A");
+        assert!(update_contains_firmware(&update));
+        assert!(!update_contains_firmware(&driver_update(1, "Display driver", "PCI\\GPU\\A")));
+
+        let (_, context) = two_target_plan();
+        let package = DriverPackageDescriptor {
+            path: r"C:\Drivers\Intel_BIOS_Update.exe".into(),
+            expected_publisher: "Intel Corporation".into(),
+            sha256: "A".repeat(64),
+            args: vec![],
+        };
+        assert!(build_manual_driver_plan(
+            &context.system, &context.inventory, "PCI\\GPU\\A", package.clone()
+        ).is_err());
+
+        let mut safe = package;
+        safe.path = r"C:\BIOS archive\display.exe".into();
+        let mut plan = build_manual_driver_plan(
+            &context.system, &context.inventory, "PCI\\GPU\\A", safe
+        ).unwrap();
+        assert!(validate_driver_plan(&plan, &context.system, &context.inventory, &context.search).is_ok());
+        plan.items[0].manual_package.as_mut().unwrap().path =
+            r"C:\Drivers\firmware.exe".into();
+        assert!(validate_driver_plan(&plan, &context.system, &context.inventory, &context.search).is_err());
     }
 
     #[test]
