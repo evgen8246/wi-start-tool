@@ -1,0 +1,58 @@
+{
+  "recordedUtc": "2026-12-31T21:52:19.1136803Z",
+  "codeCommit": "af273f5d3bb85963255fcd9812d82a4ea38d39c9",
+  "ciRun": 53043044787,
+  "artifact": 18361749464,
+  "sha256": "5CF87BDC7D0C92C8EC9899BE1E1E453DAAC3DA87214EAD09A35434680A8029E4",
+  "authenticode": "NotSigned",
+  "guestBuild": "26300.10251",
+  "checkpoint": "WI-before-20261231-215023-485",
+  "offline": {
+    "planAction": "privacy-feedback-frequency",
+    "planSeconds": 1.3,
+    "hardwareOk": true,
+    "devices": 66
+  },
+  "catalog": {
+    "modifiedInfRejected": true,
+    "installedInfAccepted": true
+  },
+  "limitations": [
+    "Applicable WUA package not installed",
+    "GUI interruption and installer scenarios remain open",
+    "Signed MSI and EXE not tested"
+  ],
+  "cliCompatibility": {
+    "originalLogUnchanged": true,
+    "offline": true,
+    "candidateRolledBack": true,
+    "registrySequence": [
+      1,
+      0,
+      1
+    ],
+    "releasedApplied": true
+  },
+  "mixedPlan": {
+    "neighborPreserved": true,
+    "offline": true,
+    "registrySequence": [
+      1,
+      0,
+      1
+    ],
+    "fixtureRemoved": true,
+    "irreversibleSkipped": 1
+  },
+  "failures": {
+    "stalePlanBlocked": true,
+    "journalFailureBlocked": true,
+    "lockBlocked": true,
+    "settingUnchanged": true
+  },
+  "automatedUiTests": {
+    "recoveryWarningRendered": true,
+    "windowInteractionVerified": false,
+    "equalCardSizes": true
+  }
+}
