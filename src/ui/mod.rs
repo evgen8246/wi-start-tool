@@ -176,6 +176,7 @@ struct AppState {
     installer_requests: Vec<InstallerRequest>,
     installer_plan: Option<(Plan, Vec<(String, String)>)>,
     installer_confirmed: bool,
+    installer_receiver: Option<Receiver<Result<(RunLog, bool), String>>>,
     reboot_recommended: bool,
     reboot_confirmed: bool,
     hardware: Option<HardwareReport>,
@@ -246,6 +247,7 @@ impl AppState {
             installer_requests: Vec::new(),
             installer_plan: None,
             installer_confirmed: false,
+            installer_receiver: None,
             reboot_recommended: false,
             reboot_confirmed: false,
             hardware: None,
@@ -413,36 +415,73 @@ impl AppState {
         }
     }
 
-    fn run_queue_plan(&mut self) {
+    fn run_queue_plan(&mut self, ctx: &egui::Context) {
+        if self.installer_receiver.is_some() {
+            return;
+        }
         let (Some(scan), Some(storage), Some((plan, _))) =
             (&self.scan, &self.storage, &self.installer_plan)
         else {
             self.status = "Нет подготовленной очереди установки.".to_string();
             return;
         };
-        match apply_installer_plan(
-            &WindowsInstallerBackend,
-            storage,
-            &scan.system,
-            plan,
+        let (storage, system, plan, confirmed) = (
+            storage.clone(),
+            scan.system.clone(),
+            plan.clone(),
             self.installer_confirmed,
-            interpret_exit_code,
-        ) {
-            Ok((log, reboot_needed)) => {
-                self.log_text = format_log_human(&log);
-                self.installer_plan = None;
-                self.installer_confirmed = false;
-                self.reboot_recommended = reboot_needed;
-                self.reboot_confirmed = false;
-                self.status = if reboot_needed {
-                    "Установка завершена. Требуется перезагрузка.".to_string()
-                } else {
-                    "Установка завершена.".to_string()
-                };
+        );
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = apply_installer_plan(
+                &WindowsInstallerBackend,
+                &storage,
+                &system,
+                &plan,
+                confirmed,
+                interpret_exit_code,
+            );
+            let _ = sender.send(result);
+        });
+        self.installer_receiver = Some(receiver);
+        self.installer_plan = None;
+        self.installer_confirmed = false;
+        self.status = "Очередь установки выполняется.".to_string();
+        ctx.request_repaint();
+    }
+
+    fn poll_installer_queue(&mut self, ctx: &egui::Context) {
+        let response = self.installer_receiver.as_ref().map(Receiver::try_recv);
+        match response {
+            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(200)),
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.installer_receiver = None;
+                self.status = "Очередь прервана. Проверьте журнал перед повторным запуском.".into();
             }
-            Err(err) => {
-                self.status = format!("Ошибка установки: {err}");
+            Some(Ok(result)) => {
+                self.installer_receiver = None;
+                match result {
+                    Ok((log, reboot_needed)) => {
+                        self.log_text = format_log_human(&log);
+                        self.reboot_recommended = reboot_needed;
+                        self.reboot_confirmed = false;
+                        let incomplete = log.operations.iter().any(|op| {
+                            op.status != crate::core::OperationStatus::Applied
+                        });
+                        self.status = if incomplete {
+                            "Очередь завершена с пропусками или ошибками. Проверьте журнал.".into()
+                        } else if reboot_needed {
+                            "Установка завершена. Требуется перезагрузка.".to_string()
+                        } else {
+                            "Установка завершена.".to_string()
+                        };
+                    }
+                    Err(err) => {
+                        self.status = format!("Ошибка установки: {err}");
+                    }
+                }
             }
+            None => {}
         }
     }
 
@@ -1469,7 +1508,7 @@ impl AppState {
             });
         }
         if trigger_run_queue {
-            self.run_queue_plan();
+            self.run_queue_plan(ui.ctx());
         }
 
     }
@@ -2454,6 +2493,10 @@ impl eframe::App for AppState {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_driver_search(ui.ctx());
         self.poll_driver_queue(ui.ctx());
+        self.poll_installer_queue(ui.ctx());
+        if self.installer_receiver.is_some() {
+            ui.disable();
+        }
         if let Some(rx) = &self.review_rx {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
