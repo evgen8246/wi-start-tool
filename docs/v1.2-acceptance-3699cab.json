@@ -1,0 +1,19 @@
+{
+  "candidate": "3699cab",
+  "ciRun": 53064852123,
+  "artifact": 18371830748,
+  "sha256": "333A1E5414E9D4BFC9A839DEC0FE7A52804D85B511CE834F15CF68549C6B1C14",
+  "authenticode": "NotSigned",
+  "rustOfflineTests": 60,
+  "onlineWua": "success, 0 updates",
+  "guestBuild": "26300.10251",
+  "guestSmoke": { "hashMatched": true, "hardwareOk": true, "devices": 67 },
+  "driverJournal": {
+    "writeBeforeInstall": true,
+    "writeFailureBlocksInstall": true,
+    "resultWriteFailureLeavesInProgress": true,
+    "uiWarningTest": true,
+    "method": "automated queue and egui tests"
+  },
+  "decision": "NO-GO"
+}
