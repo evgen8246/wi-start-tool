@@ -1,0 +1,28 @@
+{
+  "candidate": "47b85c3",
+  "baseMain": "264b49e",
+  "mainBehind": 0,
+  "ciRun": 53061992637,
+  "artifact": 18370276234,
+  "sha256": "D9A105F66B1E9B8BF7F14143502668BC514E549682C5B47C76AFF09F9DAA77B1",
+  "authenticode": "NotSigned",
+  "rustOfflineTests": 60,
+  "onlineWua": "success, 0 updates on CI",
+  "guestSmoke": { "hashMatched": true, "plan": true, "hardware": true },
+  "installerGui": {
+    "method": "Windows UI Automation, no screen capture",
+    "signedProcessFixture": true,
+    "responsiveDuringQueue": true,
+    "failureExitCode": 7,
+    "failureStatusVisible": true
+  },
+  "previousCandidateRealInstall": {
+    "candidate": "b5d33f7",
+    "msiExit": 0,
+    "msiVerifiedState": "no new Uninstall entry detected; already installed",
+    "exe": "UAC cancelled in guest, exit 65535",
+    "error50Reproduced": false
+  },
+  "dependenciesChanged": false,
+  "decision": "NO-GO"
+}
