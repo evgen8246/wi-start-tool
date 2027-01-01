@@ -2118,6 +2118,12 @@ impl AppState {
                         completed,
                         log.operations.len()
                     )).size(11.0).color(p.text));
+                    for operation in log.operations.iter().filter(|op| op.status == crate::core::DriverOperationStatus::InProgress) {
+                        ui.label(RichText::new(format!(
+                            "Установка {} могла начаться. Проверьте журнал и состояние устройства перед новым планом.",
+                            operation.update_id
+                        )).size(10.5).color(p.warn_fg));
+                    }
                 }
                 ui.label(RichText::new("Если нужно, откройте «Защита системы» → «Восстановление системы» и выберите указанную точку. Повторный запуск требует нового поиска и нового подтверждённого плана.").size(11.0).color(p.text_muted));
                 if let Some(lock) = self.storage.as_ref().and_then(|storage| storage.active_lock_description().ok().flatten()) {

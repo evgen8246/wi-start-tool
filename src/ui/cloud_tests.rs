@@ -21,7 +21,20 @@ fn interrupted_driver_queue_displays_recovery_and_lock_warning() {
         started_at_unix: 1,
         finished_at_unix: None,
         restore_point_sequence: None,
-        operations: Vec::new(),
+        operations: vec![crate::core::DriverOperation {
+            update_id: "test-update".into(),
+            revision: 1,
+            source: crate::core::DriverSource::WindowsUpdate,
+            target_instance_ids: vec![],
+            status: crate::core::DriverOperationStatus::InProgress,
+            file_sha256: vec![],
+            hresult: None,
+            reboot_required: false,
+            reason: None,
+            before: vec![],
+            after: vec![],
+            target_driver_version: None,
+        }],
     });
     let ctx = egui::Context::default();
     let palette = app.palette();
@@ -37,6 +50,7 @@ fn interrupted_driver_queue_displays_recovery_and_lock_warning() {
     assert!(contains("Незавершённых запусков"));
     assert!(contains("Незавершённых очередей драйверов"));
     assert!(contains("active.lock"));
+    assert!(contains("Установка test-update могла начаться"));
     std::fs::remove_dir_all(root).unwrap();
 }
 

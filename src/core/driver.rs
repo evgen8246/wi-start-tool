@@ -120,6 +120,7 @@ pub struct DriverPlan {
 #[serde(rename_all = "snake_case")]
 pub enum DriverOperationStatus {
     Pending,
+    InProgress,
     Succeeded,
     Failed,
     Skipped,
@@ -308,6 +309,8 @@ pub fn apply_driver_plan_with_progress(
     storage.save_driver_log(&log)?;
     for index in ready_items {
         let item = &plan.items[index];
+        log.operations[index].status = DriverOperationStatus::InProgress;
+        storage.save_driver_log(&log)?;
         progress(DriverQueueProgress::Installing {
             order: item.order + 1,
             total: plan.items.len() as u32,
@@ -1471,10 +1474,19 @@ mod tests {
             source_error: false,
             restore_error: false,
         };
-        let storage = mock_queue_storage(Some(3));
-        assert!(apply_driver_plan(&backend, &storage, &plan, true).is_err());
-        assert_eq!(*backend.install_calls.borrow(), 1);
-        assert!(!*storage.locked.borrow());
+        for (failure_at, expected_installs) in [(3, 0), (4, 1), (5, 1)] {
+            *backend.install_calls.borrow_mut() = 0;
+            let storage = mock_queue_storage(Some(failure_at));
+            assert!(apply_driver_plan(&backend, &storage, &plan, true).is_err());
+            assert_eq!(*backend.install_calls.borrow(), expected_installs);
+            assert!(!*storage.locked.borrow());
+            if failure_at == 4 {
+                let logs = storage.saved_logs.borrow();
+                let last = logs.last().unwrap();
+                assert_eq!(last.operations[0].status, DriverOperationStatus::InProgress);
+                assert_eq!(last.operations[1].status, DriverOperationStatus::Pending);
+            }
+        }
     }
 
     #[test]
