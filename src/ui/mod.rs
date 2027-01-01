@@ -2519,7 +2519,12 @@ impl eframe::App for AppState {
                             "Подпись и SHA-256 Intel проверены. Добавьте EXE в план.".into()
                         }
                         Ok((_, Ok(path))) => format!("Выбор изменился. Проверенный файл сохранён в {path}"),
-                        _ => "Загрузка не прошла проверку. Откройте официальную страницу Intel.".into(),
+                        Ok((id, Err(_))) if self.manual_driver_target.as_ref() == Some(&id)
+                            && !self.driver_queue_in_progress => {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(crate::platform::windows::vendor::PAGE));
+                            "Загрузка Intel недоступна или не прошла проверку. Открыта официальная страница Intel.".into()
+                        }
+                        _ => "Загрузка Intel не завершена. Официальная ссылка доступна во вкладке «Железо».".into(),
                     };
                 }
             }
