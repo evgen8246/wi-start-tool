@@ -1,0 +1,13 @@
+{
+  "candidate": "7f4c7e6",
+  "ciRun": 53063739362,
+  "artifact": 18370638501,
+  "sha256": "BEC50FBEFEE9D54E9A2CCF57D993FAFA3DB88FA4396525850FB11753A2C94027",
+  "authenticode": "NotSigned",
+  "rustOfflineTests": 60,
+  "onlineWua": "success, 0 updates",
+  "guestBuild": "26300.10251",
+  "guestSmoke": { "hashMatched": true, "hardwareOk": true, "devices": 67 },
+  "intelFallback": "implemented; live GUI requires AX210",
+  "decision": "NO-GO"
+}
